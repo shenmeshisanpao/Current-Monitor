@@ -90,7 +90,7 @@ class ElfFile:
         self._dyn = None
 
     def v2o(self, va):
-        for vaddr, off, fsz, msz in self.loads:
+        for vaddr, off, _fsz, msz in self.loads:
             if vaddr <= va < vaddr + msz:
                 return off + (va - vaddr)
         return None
@@ -521,7 +521,9 @@ def _gddaq_mem_snapshot(pid, off, vptr_mw, vptr_rt, state, scan_budget=30.0):
     st["file_prefix"] = p
     st["run_number"] = int(r) if (r and r.isdigit()) else None
 
-    rt = state.get("rt") or _gddaq_read_u64(mem, mw + off["readout"])
+    # The GUI may replace its readout object while the previous one is still alive.
+    current_rt = _gddaq_read_u64(mem, mw + off["readout"])
+    rt = state.get("rt") if current_rt is None else current_rt
     ctx = state.get("ctx", {})
     regs = ctx.get("regions") or mem.regions()
     base = ctx.get("base")
@@ -537,7 +539,8 @@ def _gddaq_mem_snapshot(pid, off, vptr_mw, vptr_rt, state, scan_budget=30.0):
                 mem, vptr_rt_real, groups,
                 budget=max(0.0, min(10.0, deadline - time.monotonic())))
             if found:
-                hit = found[0]
+                hit = next((addr for addr in found
+                            if _gddaq_read_u64(mem, addr + 0x10) == mw), None)
         if hit:
             st["note"] = "mReadoutThread 偏移已失效, 已按 vtable 重新定位"
             rt = hit
@@ -724,14 +727,11 @@ import getpass
 import tempfile
 import atexit
 import serial
-import struct
-import time
 import numpy as np
 import shutil
-import re
+import errno
 import socket
 import subprocess
-import json
 from datetime import datetime
 from decimal import Decimal, getcontext
 from PyQt5 import QtWidgets, QtCore, QtGui
@@ -762,7 +762,7 @@ rcParams['grid.alpha'] = 0.7
 
 # 应用版本号 (与 about.html 中显示的版本保持一致)
 # Application version (kept in sync with the version shown in about.html)
-VERSION = "v1.1.1"
+VERSION = "v1.1.2"
 
 # 单位到 mA 的转换系数 (模块级常量, 供主窗口与设置对话框共用)
 # (Unit-to-mA conversion factors, shared by the main window and settings dialogs)
@@ -771,6 +771,16 @@ UNIT_FACTORS = {
     "μA": 0.001,
     "nA": 0.000001
 }
+
+
+def linked_csv_filename(run_name, run_number):
+    """联动模式采用外部轮号，不足四位时补零。"""
+    return f"{run_name}_{run_number:04d}.csv"
+
+
+def above_threshold(value, limit):
+    """Compare a meter reading to a physical threshold at the meter's float32 precision."""
+    return value > limit and not math.isclose(value, limit, rel_tol=2 ** -24)
 
 
 class CurrentSpinBox(QtWidgets.QDoubleSpinBox):
@@ -839,7 +849,7 @@ def validate_response(response, slave_address=1, function_code=3):
     Validate a response frame: slave address, function code (including the
     exception bit), byte count and CRC. Guards against noise and misaligned
     frames being parsed as valid data."""
-    if len(response) < 9:
+    if len(response) != 9:
         return False
     if response[0] != slave_address:
         return False
@@ -1132,6 +1142,7 @@ class StatusMonitor:    # 类: 监控逻辑核心
         # 预设 maxlen 兜底, update_params() 会按采样间隔重算
         # (Default maxlen as a fallback; update_params() recomputes it)
         self.history = deque(maxlen=100)
+        self._history_times = deque(maxlen=100)
         self.window_seconds = 10.0  # 窗口时间长度
         self.sample_interval = 0.1  # 采样间隔(s)，会在运行时更新
         
@@ -1143,15 +1154,15 @@ class StatusMonitor:    # 类: 监控逻辑核心
         
         self.spike_mode = "percent" # "value" or "percent"
         self.spike_threshold = 0.5 # 0.5 mA
-        self.spike_percent = 50.0  # 20%
+        self.spike_percent = 50.0
         
         self.hold_time = 10.0      # 警告保持时间
         
         # 脉冲模式设置
         self.pulse_mode = False     # 脉冲模式开关，默认关闭(直流模式)
         self.zero_timeout = 3.0     # 脉冲模式下零值持续超时时间(秒)
-        self.last_nonzero_time = 0  # 最后一次检测到非零电流的时间戳
-        
+        self.last_nonzero_time = None
+
         # 内部状态
         self.warning_state = "RUN" # RUN, PEAK, DROP, ZERO
         self.warning_end_time = 0
@@ -1159,16 +1170,19 @@ class StatusMonitor:    # 类: 监控逻辑核心
 
     def reset(self):
         self.history.clear()
-        self.warning_state = "RUN"
-        self.warning_end_time = 0
+        self._history_times.clear()
+        self.clear_warning()
         self.is_running = False
-        self.last_nonzero_time = 0
+        self.last_nonzero_time = None
 
     def start(self):
+        self.reset()
         self.is_running = True
-        self.history.clear()
-        self.warning_state = "RUN"
         self.last_nonzero_time = time.monotonic()
+
+    def missing_sample(self):
+        # An unobserved interval is not evidence of continuous low current.
+        self.last_nonzero_time = None
 
     def stop(self):
         self.is_running = False
@@ -1189,8 +1203,8 @@ class StatusMonitor:    # 类: 监控逻辑核心
         # 如果长度变化，调整deque
         if self.history.maxlen != new_maxlen:
             # 创建一个新的deque，保留旧数据
-            new_deque = deque(self.history, maxlen=new_maxlen)
-            self.history = new_deque
+            self.history = deque(self.history, maxlen=new_maxlen)
+            self._history_times = deque(self._history_times, maxlen=new_maxlen)
 
     def process(self, current_val):
         if not self.enabled:
@@ -1201,23 +1215,20 @@ class StatusMonitor:    # 类: 监控逻辑核心
         now = time.monotonic()
         abs_val = abs(current_val)
 
-        # 脉冲模式：仅检测信号丢失，跳过突变检测
-        # 电流持续为零超过 zero_timeout 秒才报警 ZERO，避免脉冲 low 期误触发
+        is_zero = above_threshold(self.zero_threshold, abs_val)
         if self.pulse_mode:
-            if abs_val >= self.zero_threshold:
-                # 检测到电流，更新时间戳
+            if not is_zero or self.last_nonzero_time is None:
                 self.last_nonzero_time = now
-                if self.warning_state == "ZERO":
-                    self.warning_state = "RUN"
-                return "RUN"
-            else:
-                # 电流为零，检查是否超时
-                if now - self.last_nonzero_time > self.zero_timeout:
-                    self.warning_state = "ZERO"
-                    return "ZERO"
-                else:
-                    # 在 low 期但未超时，正常
-                    return "RUN"
+            self.warning_state = ("ZERO" if is_zero and
+                                  now - self.last_nonzero_time > self.zero_timeout else "RUN")
+            return self.warning_state
+
+        # Limit by elapsed time as well as count. Keep one preceding sample
+        # for the one-sample window when the interval is longer than the window.
+        horizon = max(self.window_seconds, self.sample_interval * 1.1)
+        while self._history_times and now - self._history_times[0] > horizon:
+            self._history_times.popleft()
+            self.history.popleft()
 
         # 以下为直流模式逻辑
 
@@ -1227,13 +1238,14 @@ class StatusMonitor:    # 类: 监控逻辑核心
                 self.warning_state = "RUN"
 
         # 2. 零值检测 (优先级最高)
-        if abs_val < self.zero_threshold:
+        if is_zero:
             self.warning_state = "ZERO"
             # ZERO 期间也更新历史, 保持窗口反映真实信号;
             # 否则恢复后与过时的历史均值比较会误触发 PEAK
             # (Keep history updated during ZERO so the window tracks reality;
             #  otherwise a stale average would falsely trigger PEAK on recovery)
             self.history.append(abs_val)
+            self._history_times.append(now)
             # ZERO 状态：电流恢复后自动变 RUN (由下面的恢复逻辑处理)
             return "ZERO"
 
@@ -1246,6 +1258,7 @@ class StatusMonitor:    # 类: 监控逻辑核心
         # 如果历史数据太少，处于初始化阶段，不报警
         if len(self.history) < min(2, self.history.maxlen):
             self.history.append(abs_val)
+            self._history_times.append(now)
             return self.warning_state if self.warning_state != "RUN" else "INIT"
 
         # 计算平均值 (基准线)
@@ -1257,19 +1270,19 @@ class StatusMonitor:    # 类: 监控逻辑核心
 
         # 4. 突变检测
         if self.spike_mode == "value":
-            if diff > self.spike_threshold:
+            if above_threshold(diff, self.spike_threshold):
                 trigger_type = "PEAK"
                 triggered = True
-            elif diff < -self.spike_threshold:
+            elif above_threshold(-diff, self.spike_threshold):
                 trigger_type = "DROP"
                 triggered = True
         else: # percent mode
             if avg_val > 1e-9: # 防止分母为0
                 pct = (diff / avg_val) * 100.0
-                if pct > self.spike_percent:
+                if above_threshold(pct, self.spike_percent):
                     trigger_type = "PEAK"
                     triggered = True
-                elif pct < -self.spike_percent:
+                elif above_threshold(-pct, self.spike_percent):
                     trigger_type = "DROP"
                     triggered = True
 
@@ -1283,6 +1296,7 @@ class StatusMonitor:    # 类: 监控逻辑核心
         # 6. 更新历史 (放在判断之后，这样突变点本身在下一帧才会进入平均值，
         # 从而保证当前帧能检测到差异。如果先append再算平均，突变会被平均值稀释)
         self.history.append(abs_val)
+        self._history_times.append(now)
 
         return self.warning_state
 
@@ -1430,6 +1444,7 @@ class MonitorSettingsDialog(QDialog):       #类: 设置对话框
             # 阈值按显示单位输入, 乘以换算系数转为 mA 存储
             # (Thresholds entered in the display unit, converted to mA)
             factor = UNIT_FACTORS.get(self.unit1 if i == 0 else self.unit2, 1.0)
+            before = (monitor.enabled, monitor.pulse_mode, monitor.zero_threshold)
             monitor.enabled = inputs["enable"].isChecked()
             monitor.window_seconds = inputs["window"].value()
             monitor.zero_threshold = inputs["zero"].value() * factor
@@ -1439,6 +1454,9 @@ class MonitorSettingsDialog(QDialog):       #类: 设置对话框
             monitor.spike_threshold = inputs["thresh_val"].value() * factor
             monitor.spike_percent = inputs["thresh_pct"].value()
             monitor.hold_time = inputs["hold"].value()
+            if monitor.is_running and before != (monitor.enabled, monitor.pulse_mode,
+                                                 monitor.zero_threshold):
+                monitor.start()
             
         super().accept()
 
@@ -1560,6 +1578,7 @@ class GDDAQSettingsDialog(QDialog):      # 类: GDDAQ 设置对话框
         method = self.method_combo.currentData() if hasattr(self, "method_combo") else "log"
         self.proc_name_input.setEnabled(method == "log")
         linked = getattr(self.parent(), "active_daq_mode", None) == "gddaq"
+        self.method_combo.setEnabled(not linked)
         self.version_combo.setEnabled(method == "memory" and not linked)
 
         if method == "log" and (not search_dir or not proc_name):
@@ -1634,6 +1653,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.serialport1.bytesize = 8
         self.serialport1.stopbits = 1
         self.serialport1.timeout = 0.1
+        self.serialport1.write_timeout = 0.1
         
         self.serialport2 = serial.Serial()
         if sys.platform.startswith('win'):
@@ -1646,6 +1666,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.serialport2.bytesize = 8
         self.serialport2.stopbits = 1
         self.serialport2.timeout = 0.1
+        self.serialport2.write_timeout = 0.1
         
         # 初始化变量
         self.run_stat = False
@@ -1704,7 +1725,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         #  hard-coded in the DAQ_Master software and cannot be changed. It is
         #  only parsed in a known format, and derived paths never reach a shell)
         self.daq_status_file = "/tmp/daq_status.txt"
-        self.daq_last_mtime = 0
+        self._status_error = None
         self.daq_master_running = False    # DAQ_Master 外部程序当前是否 RUNNING (由 check_daq_status 维护)
         self.daq_timer = QTimer()
         self.daq_timer.timeout.connect(self.check_daq_status)
@@ -1719,31 +1740,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.gddaq_timer = QTimer()
         self.gddaq_timer.timeout.connect(self.check_gddaq_status)
         self.gddaq_timer.setInterval(1000)  # 每1秒检查一次
-        self.gddaq_last_state = "IDLE"      # 上次状态: IDLE / RUNNING / FINISHED / CRASHED
-        self.gddaq_last_log_mtime = 0       # run.log 上次 mtime
-        self.gddaq_last_alive_time = None   # 进程最后存活时刻 (崩溃时冻结计时)
-        self.gddaq_dir_invalid_logged = False  # 数据目录失效日志去重标志 (每 run 只记一次)
-        # 进程存活上次状态 (None=本次启用后尚未检测; 用于进程出现/退出的边沿检测日志)
-        # (Last process-liveness state, None = not yet polled since enabling;
-        #  used for edge detection so process start/exit gets logged once)
         self.gddaq_proc_alive_last = None
-        # 同文件夹重启取数跟踪 (GUI-Qt 20260709 实测: 重启取数不写新的 Start 行,
-        # 仅在该段结束时追加一个 Stop 块; 取数期间数据文件按 ~5MB 块持续落盘,
-        # 因此"数据文件比 run.log 新"是唯一的"取数进行中"信号, 检测有天然滞后)
-        # (Same-folder restart tracking: restarts write no new Start line, only
-        #  append a Stop block at the end; data files keep flushing in ~5MB
-        #  chunks while acquiring, so "data files newer than run.log" is the
-        #  only in-progress signal — detection is inherently delayed)
-        self.gddaq_follow_stop_count = 0    # 开始跟随当前取数段时的 Stop 块总数
-        self.gddaq_fin_stop_count = 0       # 进入 FINISHED 时的 Stop 块总数 (漏段检测基准)
-        self.gddaq_finished_since = None    # 进入 FINISHED 的时刻 (重启检测宽限期基准)
-        self.gddaq_restart_eps = 2.0        # 数据文件需比 run.log 新多少秒才算取数中 (秒)
-        self.gddaq_restart_grace = 10.0     # Stop 后的重启检测宽限期 (秒), 规避收尾写入顺序抖动
-        # run.log 解析缓存: 仅 mtime 变化时重新解析, 避免每秒全量读文件
-        # (Parse cache: re-parse only when the log's mtime changes)
-        self._gddaq_last_run_dir = None
-        self._gddaq_last_parse = None
-        self._gddaq_log_error = None
+        self.gddaq_restart_grace = 10.0
+        self._reset_log_tracking()
 
         # DAQ 模式互斥标记: None / "daq_master" / "gddaq"
         self.active_daq_mode = None
@@ -1774,25 +1773,10 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # About / Tutorial 对话框单实例引用 (非模态, 可同时操作主窗口)
         self._about_dialog = None
         self._tutorial_dialog = None
-        # recv_data 连续无响应去抖计数器 (debounce counters for recv timeouts)
-        # 达阈值(~5秒无数据)记一条 WARNING, 恢复时记 INFO
-        self.recv_none_count_1 = 0
-        self.recv_none_count_2 = 0
-        self.recv_warned_1 = False
-        self.recv_warned_2 = False
-        # send/recv 异常打印去抖标志 (分离): 断线期间每通道只打印/记录一次;
-        # send 成功清 send 标志, recv 拿到有效帧清 recv 标志 —— 分离可避免
-        # "send恢复但recv持续失败"的半恢复状态下 recv 异常被抑制
-        # (Separate debounce flags so a half-recovered link — send OK but recv
-        #  failing — still gets its recv errors logged)
-        self.send_err_logged = {1: False, 2: False}
-        self.recv_err_logged = {1: False, 2: False}
-        # CRC/帧格式错误去抖计数: 与超时无数据区分, 便于定位波特率/接线问题
-        # (CRC/format error debounce, distinguished from timeouts)
-        self.crc_err_count = {1: 0, 2: 0}
-        self.crc_err_warned = {1: False, 2: False}
-        # update_data 顶层异常打印去抖标志 (Debounce for the top-level handler)
-        self._update_err_logged = False
+        self._reset_communication()
+        self._session_id = 0
+        self._closing = False
+        self._helper_starting = False
 
         # 然后创建UI和菜单栏
         self.init_ui()
@@ -1991,7 +1975,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self.current2_label.setText("Channel 2 Current: --- (Disabled)")
             self.current2_label.setStyleSheet("font-size: 14px; font-weight: bold; color: gray;")
         else:
-            self.current2_label.setText("Channel 2 Current: --- mA")
+            self.current2_label.setText(f"Channel 2 Current: --- {self.unit_ch2}")
             self.current2_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #ff7f0e;")
             
         print(f"Mode Switched: {'Single Channel' if self.single_channel_mode else 'Dual Channel'}")
@@ -2000,6 +1984,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
     def toggle_daq_connection(self):    #  DAQ_Master 联动功能实现
         """切换 DAQ_Master 连接模式 (与 GDDAQ 互斥)"""
         is_connected = self.daq_connect_action.isChecked()
+        if self._helper_starting or self._closing:
+            self.daq_connect_action.setChecked(False)
+            return
         
         if is_connected:
             # Windows 不支持 DAQ_Master 联动 (状态文件路径 /tmp/daq_status.txt
@@ -2021,28 +2008,13 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self.active_daq_mode = "daq_master"
             self.gddaq_connect_action.setEnabled(False)  # 联动期间禁用对方入口
 
-            # 开启模式：锁定文件名输入，初始化时间戳，启动定时器
+            # 开启模式：锁定文件名输入，启动定时器
             self.filename_input.setEnabled(False)
             self.browse_button.setEnabled(False)
             self.file_mode_combo.setEnabled(False)
             
-            # 初始化 last_mtime，忽略开启前的旧状态（参考你的 monitor_daq 逻辑）
-            if os.path.exists(self.daq_status_file):
-                try:
-                    self.daq_last_mtime = os.path.getmtime(self.daq_status_file)
-                except OSError:
-                    self.daq_last_mtime = 0
-            else:
-                # 文件不存在时清零基线: 避免上次残留的较大 mtime 漏掉
-                # 以保留时间戳方式 (cp -p / 备份还原) 重建后的第一个信号
-                # (Reset the baseline when the file is absent: a stale large
-                #  mtime would swallow the first signal if the file is later
-                #  restored with a preserved timestamp)
-                self.daq_last_mtime = 0
-
-            # 重置外部运行标志: 启用后 200ms 内首读即校准 (mtime=0 机制保证读到当前状态)
-            # (Reset the external-running flag; the first poll within 200ms
-            #  re-calibrates it, guaranteed by the mtime=0 mechanism)
+            # The first poll also covers a run already in progress.
+            self._status_error = None
             self.daq_master_running = False
 
             self.daq_timer.start()
@@ -2068,67 +2040,84 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self.log_bus.log("INFO", "DAQ_Master auto-link disabled")
             self._set_save_status("DAQ_Master Mode: Disabled", 'black')
 
+    def _status_unavailable(self, message):
+        """A missing source is not a STOP. Keep recording, but make uncertainty visible."""
+        if message != self._status_error:
+            self.log_bus.log("WARNING", message)
+            self._status_error = message
+        if self.active_daq_mode == "gddaq" and self.gddaq_proc_alive_last is False:
+            self._set_save_status("GDDAQ: process not found! Waiting for restart.", "red")
+        else:
+            self._set_save_status(message, "orange")
+
+    def _status_recovered(self, source):
+        if self._status_error is not None:
+            self._status_error = None
+            self.log_bus.log("INFO", f"{source} status recovered")
+            return True
+        return False
+
     def check_daq_status(self):
-        """Follow DAQ run identity; acknowledge a START only after it succeeds."""
+        """Read the small status file every poll, even after a same-mtime replacement."""
+        if self.active_daq_mode != "daq_master" or self._closing:
+            return
         try:
-            current_mtime = os.path.getmtime(self.daq_status_file)
-            if current_mtime == self.daq_last_mtime:
-                return
             with open(self.daq_status_file, "r") as f:
                 lines = [line.strip() for line in f]
-            if not lines:
-                return  # Writer may still be replacing the status; retry next poll.
-
-            if lines[0] == "STATUS: RUNNING":
-                self.daq_master_running = True
-                if len(lines) < 4 or not lines[1] or not lines[3]:
-                    return
-                try:
-                    run_num = int(lines[2])
-                    if run_num < 0:
-                        raise ValueError("negative run number")
-                except ValueError:
-                    self._report_start_error("daq_master", "Invalid DAQ run number")
-                    return
-                filename = f"{lines[1]}_{run_num:05d}.csv"
-                save_dir = os.path.join(os.path.dirname(lines[3]), "current_data")
-                full_path = os.path.realpath(os.path.join(save_dir, filename))
-
-                if self.run_stat:
-                    # Never take ownership of a manually started run.
-                    if (self.run_source != "daq_master"
-                            or os.path.realpath(self.filename) == full_path):
-                        self.daq_last_mtime = current_mtime
-                        return
-                    # STOP can be missed between polls; a new identity still
-                    # closes the old CSV and resets the integrals.
-                    self.stop_monitoring(source="daq_master")
-                try:
-                    os.makedirs(save_dir, exist_ok=True)
-                except OSError as e:
-                    self._report_start_error("daq_master", "Cannot create save directory: " + str(e))
-                    return
-                self.filename_input.setText(full_path)
-                self.file_mode = "append"
-                self.file_mode_combo.setCurrentIndex(0)
-                self.start_monitoring(source="daq_master")
-                if not self.run_stat:
-                    return  # Keep the signal pending so transient failures retry.
-                self.log_bus.log("INFO", f"DAQ_Master signal: START (file={filename})")
-                self._set_save_status(f"DAQ Linked: Running {filename}", "green")
-            elif lines[0] == "STATUS: STOPPED":
-                self.daq_master_running = False
-                if self.run_stat and self.run_source == "daq_master":
-                    self.log_bus.log("INFO", "DAQ_Master signal: STOP")
-                    self.stop_monitoring(source="daq_master")
-                    self._set_save_status("DAQ Linked: Stopped", "orange")
-            else:
-                return
-            self.daq_last_mtime = current_mtime
-        except FileNotFoundError:
+        except (OSError, UnicodeError) as e:
+            self._status_unavailable(f"DAQ_Master: status unavailable, retrying ({e})")
             return
-        except Exception as e:
-            self._report_start_error("daq_master", "Cannot process DAQ status: " + str(e))
+
+        if lines and lines[0] == "STATUS: STOPPED":
+            self.daq_master_running = False
+            self._status_recovered("DAQ_Master")
+            self._start_error_key = None
+            if self.run_stat and self.run_source == "daq_master":
+                self.log_bus.log("INFO", "DAQ_Master signal: STOP")
+                self.stop_monitoring(source="daq_master")
+            self._set_save_status("DAQ Linked: Stopped", "orange")
+            return
+
+        if (len(lines) < 4 or lines[0] != "STATUS: RUNNING"
+                or not lines[1] or not lines[3]):
+            self._status_unavailable("DAQ_Master: incomplete status, retrying")
+            return
+        self.daq_master_running = True
+        try:
+            if not re.fullmatch(r"[0-9]+", lines[2]):
+                raise ValueError("Invalid DAQ run number")
+            if os.path.basename(lines[1]) != lines[1]:
+                raise ValueError("Invalid DAQ run name")
+            filename = linked_csv_filename(lines[1], int(lines[2]))
+            save_dir = os.path.join(os.path.dirname(lines[3]), "current_data")
+            full_path = os.path.realpath(os.path.join(save_dir, filename))
+        except (ValueError, OSError) as e:
+            if self.run_stat and self.run_source == "daq_master":
+                self.stop_monitoring(source="daq_master")
+            self._report_start_error("daq_master", str(e))
+            return
+
+        recovered = self._status_recovered("DAQ_Master")
+        if self.run_stat:
+            if self.run_source != "daq_master":
+                return
+            if self.filename == full_path:
+                if recovered:
+                    self._set_save_status(f"DAQ Linked: Running {filename}", "green")
+                return
+            self.stop_monitoring(source="daq_master")
+        try:
+            os.makedirs(save_dir, exist_ok=True)
+        except OSError as e:
+            self._report_start_error("daq_master", "Cannot create save directory: " + str(e))
+            return
+        self.filename_input.setText(full_path)
+        self.file_mode = "append"
+        self.file_mode_combo.setCurrentIndex(0)
+        self.start_monitoring(source="daq_master")
+        if self.run_stat:
+            self.log_bus.log("INFO", f"DAQ_Master signal: START (file={filename})")
+            self._set_save_status(f"DAQ Linked: Running {filename}", "green")
 
     # ===================== GDDAQ 联动功能 =====================
 
@@ -2141,7 +2130,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self,
             version=self.gddaq_version
         )
-        if dialog.exec_() == QDialog.Accepted:
+        if dialog.exec_() == QDialog.Accepted and not self.run_stat:
             search_dir, proc_name, method, version = dialog.get_values()
 
             # 检测方式不可在联动开启期间切换 (log/memory 的轮询循环与
@@ -2152,14 +2141,17 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 QMessageBox.warning(self, "Warning",
                     "Detection method cannot be changed while the GDDAQ link is active.\n"
                     "Disconnect the GDDAQ link first (the running method was kept).")
-                method = self.gddaq_detect_method
+                return
 
             if version != self.gddaq_version and self.active_daq_mode == "gddaq":
                 QMessageBox.warning(self, "Warning",
                     "GDDAQ version cannot be changed while the GDDAQ link is active.\n"
                     "Disconnect the GDDAQ link first (the current version was kept).")
-                version = self.gddaq_version
+                return
 
+            if (method == "log" and not search_dir) or (search_dir and not os.path.isdir(search_dir)):
+                QMessageBox.warning(self, "Warning", "Invalid GDDAQ data directory")
+                return
             self.gddaq_search_dir = search_dir
             self.gddaq_proc_name = proc_name
             self.gddaq_detect_method = method
@@ -2173,33 +2165,35 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 f"method={self.gddaq_detect_method}, version={self.gddaq_version}")
 
     def _gddaq_mem_paths(self):
-        """确定内存法状态/停止文件路径 (用户私有目录, 避免 /tmp 世界可写路径被劫持)
-
-        状态文件由 root helper 原子写 (tmp+rename 后 chmod 0644)；停止标志由
-        本程序创建, 删除即请求 helper 退出。目录用 XDG_RUNTIME_DIR (700, 用户
-        私有), 回退 tempfile 目录下带 pid 后缀的子目录。
-        (Private per-user dir for the memory-mode status/stop files; the helper
-        writes the JSON status file, we own the stop flag: deleting it asks the
-        helper to exit.)
-        """
+        """Use a private, per-launch directory so old helper files cannot be reused."""
         base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
-        run_dir = os.path.join(base, "current_monitor_gddaq_%d" % os.getpid())
-        os.makedirs(run_dir, exist_ok=True)
-        try:
-            os.chmod(run_dir, 0o700)
-        except OSError:
-            pass
+        run_dir = tempfile.mkdtemp(prefix="current_monitor_gddaq_", dir=base)
         status_path = os.path.join(run_dir, "mem_status.json")
         stop_path = os.path.join(run_dir, "mem.stop")
-        # 清理上次残留的状态文件 (helper 每轮都会重写, 这里只保证起点干净)
         try:
-            os.remove(status_path)
+            with open(stop_path, "x"):
+                pass
         except OSError:
-            pass
-        # 创建停止标志: 存在 = 允许运行, 删除 = 请求退出
-        with open(stop_path, "w"):
-            pass
+            os.rmdir(run_dir)
+            raise
         return status_path, stop_path
+
+    def _cleanup_helper_paths(self):
+        status = self.gddaq_mem_status_path
+        for path in (self.gddaq_mem_stop_path, status):
+            if path:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    self.log_bus.log("WARNING", f"Cannot remove GDDAQ file: {e}")
+        if status:
+            try:
+                os.rmdir(os.path.dirname(status))
+            except OSError:
+                pass
+        self.gddaq_mem_stop_path = self.gddaq_mem_status_path = None
 
     def _start_gddaq_mem_helper(self):
         """索取 root 密码并以 sudo 启动内存读取守护子进程 (Start the root helper)
@@ -2231,7 +2225,13 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             helper_cmd = [sys.executable, os.path.abspath(__file__),
                           "--gddaq-mem-helper"]
 
-        status_path, stop_path = self._gddaq_mem_paths()
+        try:
+            status_path, stop_path = self._gddaq_mem_paths()
+        except OSError as e:
+            self.log_bus.log("ERROR", f"Cannot prepare GDDAQ runtime files: {e}")
+            QMessageBox.critical(self, "GDDAQ", f"Cannot prepare runtime files: {e}")
+            return False
+        self.gddaq_mem_status_path, self.gddaq_mem_stop_path = status_path, stop_path
 
         for attempt in range(3):
             password, ok = QInputDialog.getText(
@@ -2240,7 +2240,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 "which requires root privileges.\n\n"
                 "Enter the sudo password to start the privileged helper:",
                 QLineEdit.Password)
-            if not ok or not password:
+            if self._closing or not ok or not password:
                 return False   # 用户取消 (user cancelled)
 
             cmd = [sudo_bin, "-S", "-p", ""] + helper_cmd + [
@@ -2256,6 +2256,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 QMessageBox.critical(self, "Error",
                     f"Failed to start the memory-read helper:\n{e}")
                 return False
+            # Register the process before any nested Qt event processing.
+            self.gddaq_mem_proc = proc
             try:
                 if proc.stdin is not None:
                     proc.stdin.write((password + "\n").encode())
@@ -2268,10 +2270,13 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             # sudo 密码错误/权限失败时子进程会立刻退出 (rc != 0)
             for _ in range(15):
                 QApplication.processEvents()
+                if self._closing:
+                    return False
                 time.sleep(0.1)
                 if proc.poll() is not None:
                     break
             if proc.poll() is not None:
+                self.gddaq_mem_proc = None
                 QMessageBox.warning(self, "Authentication Failed",
                     "sudo authentication failed (wrong password?).\n"
                     f"Attempt {attempt + 1} of 3.")
@@ -2285,19 +2290,19 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             waited = 0.0
             while waited < 8.0 and not os.path.exists(status_path):
                 QApplication.processEvents()
+                if self._closing:
+                    return False
                 time.sleep(0.1)
                 waited += 0.1
                 if proc.poll() is not None:
                     break
             if proc.poll() is not None:
+                self.gddaq_mem_proc = None
                 QMessageBox.warning(self, "Helper Failed",
                     "The memory-read helper exited unexpectedly during startup.\n"
                     "See the application log for details.")
                 continue
 
-            self.gddaq_mem_proc = proc
-            self.gddaq_mem_status_path = status_path
-            self.gddaq_mem_stop_path = stop_path
             self._reset_gddaq_mem_tracking()
             print(f"GDDAQ memory helper started (pid={proc.pid})")
             self.log_bus.log("INFO", "GDDAQ memory-read helper started (sudo)")
@@ -2315,17 +2320,18 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         proc = self.gddaq_mem_proc
         if proc is None:
             return
-        # 1) 删除停止标志文件
-        try:
-            if self.gddaq_mem_stop_path:
+        self.gddaq_mem_proc = None
+        if self.gddaq_mem_stop_path:
+            try:
                 os.remove(self.gddaq_mem_stop_path)
-        except OSError:
-            pass
-        # 2) 宽限等待 ~2s (processEvents 维持 UI 响应)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                self.log_bus.log("WARNING", f"Cannot request GDDAQ helper stop: {e}")
+        # Do not dispatch new GUI commands during shutdown.
         for _ in range(20):
             if proc.poll() is not None:
                 break
-            QApplication.processEvents()
             time.sleep(0.1)
         # 3) 兜底信号: terminate (SIGTERM, sudo 转发) → kill
         if proc.poll() is None:
@@ -2336,19 +2342,16 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                     break
                 except (OSError, subprocess.TimeoutExpired):
                     continue
-        # 4) 清理状态文件
-        if self.gddaq_mem_status_path:
-            try:
-                os.remove(self.gddaq_mem_status_path)
-            except OSError:
-                pass
+        self._cleanup_helper_paths()
         print("GDDAQ memory helper stopped")
         self.log_bus.log("INFO", "GDDAQ memory-read helper stopped")
-        self.gddaq_mem_proc = None
         self._reset_gddaq_mem_tracking()
 
     def toggle_gddaq_connection(self):
         """切换 GDDAQ 连接模式 (与 DAQ_Master 互斥)"""
+        if self._helper_starting or self._closing:
+            self.gddaq_connect_action.setChecked(self._helper_starting)
+            return
         is_connected = self.gddaq_connect_action.isChecked()
 
         if is_connected:
@@ -2378,7 +2381,20 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                     return
                 # 索取 root 密码并启动 helper; 失败/取消则回退勾选
                 # (Ask for the root password and start the helper; revert on failure)
-                if not self._start_gddaq_mem_helper():
+                self._helper_starting = True
+                controls = (self.daq_connect_action, self.gddaq_connect_action,
+                            self.gddaq_settings_action, self.start_action, self.start_button)
+                for control in controls:
+                    control.setEnabled(False)
+                try:
+                    started = self._start_gddaq_mem_helper()
+                finally:
+                    self._helper_starting = False
+                    for control in controls:
+                        control.setEnabled(True)
+                if not started or self._closing:
+                    self._stop_gddaq_mem_helper()
+                    self._cleanup_helper_paths()
                     self.gddaq_connect_action.setChecked(False)
                     return
             else:
@@ -2405,19 +2421,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self.browse_button.setEnabled(False)
             self.file_mode_combo.setEnabled(False)
 
-            # 重置状态
-            self.gddaq_last_state = "IDLE"
             self.gddaq_recording_run = None
-            self._start_error_key = None
-            self.gddaq_last_log_mtime = 0
-            self.gddaq_last_alive_time = None
-            self.gddaq_dir_invalid_logged = False  # 重置目录失效去重标志
-            self.gddaq_proc_alive_last = None     # 重置进程存活边沿检测基准 (reset liveness baseline)
-            self._gddaq_last_run_dir = None        # 重置 run.log 解析缓存 (reset parse cache)
-            self._gddaq_last_parse = None
-            self.gddaq_follow_stop_count = 0       # 重置重启取数跟踪状态 (reset restart tracking)
-            self.gddaq_fin_stop_count = 0
-            self.gddaq_finished_since = None
+            self.gddaq_proc_alive_last = None
+            self._reset_log_tracking()
             # 内存法状态基准 (_start_gddaq_mem_helper 已重置, 这里兜底确保干净)
             # (Memory-mode baselines; also reset by _start_gddaq_mem_helper)
             self._reset_gddaq_mem_tracking()
@@ -2577,7 +2583,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         except OSError as e:
             self._report_start_error("gddaq", "Cannot create save directory: " + str(e))
             return False
-        self.filename_input.setText(os.path.join(save_dir, f"run_{run:05d}.csv"))
+        self.filename_input.setText(os.path.join(save_dir, linked_csv_filename("run", run)))
         self.file_mode = "append"
         self.file_mode_combo.setCurrentIndex(0)
         self._gddaq_start_dir = raw_dir
@@ -2593,42 +2599,50 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
 
     def _show_gddaq_running(self, run):
         self.gddaq_last_state = "RUNNING"
-        self._set_save_status(f"GDDAQ: Running run_{run:05d}.csv ({self.gddaq_detect_method})", 'green')
+        filename = linked_csv_filename("run", run)
+        self._set_save_status(f"GDDAQ: Running {filename} ({self.gddaq_detect_method})", 'green')
 
-    def _gddaq_max_data_mtime(self, run_dir):
-        """
-        返回 run 文件夹内除 run.log 外所有文件的最新 mtime (无可用文件返回 0.0)。
-        用于同文件夹重启取数的检测: gddaq (GUI-Qt 20260709) 重启取数时不写新的
-        Start 行, 但取数期间数据文件会持续落盘 (约每 5MB 一块), 因此
-        "数据文件比 run.log 新"即代表有取数正在进行 (存在最长约一个落盘周期的滞后)。
-        实测: 数据文件与 run.log 同文件夹存放, 命名如 data_R0539_M00.bin
-        (多采集卡时为 M00/M01/... 多个), 文件夹内正常只有数据文件和 log 两类;
-        停止取数时不足一块的剩余数据会与 Stop 块几乎同时写出 (由 2s 阈值 +
-        10s 宽限期吸收, 不会误触发重启检测)。
-        (Newest mtime among files other than run.log, 0.0 if none. Restarts
-        append no new Start line, so data files newer than run.log are the
-        only 'acquisition in progress' signal, lagging by up to one flush.
-        Data files live beside run.log as data_R<run>_M<mod>.bin; the final
-        sub-block flush lands together with the Stop block, absorbed by the
-        2s epsilon + 10s grace so it never falsely reads as a restart.)
-        """
-        max_mtime = 0.0
-        try:
-            for name in os.listdir(run_dir):
-                if name == "run.log":
-                    continue
-                path = os.path.join(run_dir, name)
-                if not os.path.isfile(path):
+    def _reset_log_tracking(self, run_dir=None):
+        self._gddaq_last_run_dir = run_dir
+        self._gddaq_log_signature = None
+        self._gddaq_last_parse = None
+        self._gddaq_data_baseline = {}
+        self._gddaq_wait_for_activity = False
+        self._status_error = None
+        self._start_error_key = None
+        self.gddaq_last_state = "IDLE"
+        self.gddaq_finished_since = None
+
+    @staticmethod
+    def _gddaq_data_files(run_dir):
+        """Collect nonempty GDDAQ data files belonging to the current run."""
+        run = int(os.path.basename(run_dir))
+        files = {}
+        with os.scandir(run_dir) as entries:
+            for entry in entries:
+                match = re.fullmatch(r".*_R([0-9]+)_M[0-9]+\.bin", entry.name)
+                if not match or int(match[1]) != run or not entry.is_file():
                     continue
                 try:
-                    mtime = os.path.getmtime(path)
-                except OSError:
+                    st = entry.stat()
+                except FileNotFoundError:
                     continue
-                if mtime > max_mtime:
-                    max_mtime = mtime
-        except OSError:
-            pass
-        return max_mtime
+                if st.st_size > 0:
+                    files[entry.name] = (st.st_ino, st.st_size)
+        return files
+
+    def _gddaq_data_changed(self, run_dir, baseline=False):
+        files = self._gddaq_data_files(run_dir)
+        if baseline:
+            self._gddaq_data_baseline = files
+            return False
+        for name, (inode, size) in files.items():
+            old_inode, old_size = self._gddaq_data_baseline.get(name, (None, 0))
+            if inode != old_inode or size > old_size:
+                return True
+            if size < old_size:
+                self._gddaq_data_baseline[name] = (inode, size)
+        return False
 
     def parse_gddaq_run_log(self, log_path):
         """
@@ -2642,7 +2656,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
           用于检测同文件夹重启取数追加的新 Stop 块
         实测 (GUI-Qt 20260709 版): 同一 run 文件夹内重启取数时 gddaq 不会写入新的
         Start 行, 只在该段结束时追加一个 Stop 块 —— 重启的"开始"在 run.log 中不可见,
-        只能依靠数据文件活动检测 (见 _gddaq_max_data_mtime)。
+        只能依靠数据文件活动检测 (见 _gddaq_data_files)。
         返回 (datetime, datetime or None, int)，读取失败抛出异常供轮询重试。
         """
         start_time = None
@@ -2679,115 +2693,109 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         return start_time, stop_time, stop_count
 
     def check_gddaq_status(self):
-        """1 s polling. Log mode follows the highest run, retaining restart heuristics."""
+        """Follow the highest run directory and distinguish sessions within a run."""
+        if self._closing or self.active_daq_mode != "gddaq":
+            return
         if self.gddaq_detect_method == "memory":
             self.check_gddaq_mem_status()
             return
-        if not os.path.isdir(self.gddaq_search_dir):
-            if not self.gddaq_dir_invalid_logged:
-                self.log_bus.log("WARNING", "GDDAQ data directory became invalid")
-                self.gddaq_dir_invalid_logged = True
-            self._set_save_status("GDDAQ: data directory invalid!", 'red')
-            # Still detect a confirmed process exit when the filesystem is unavailable.
-            if not self.is_gddaq_running():
-                self._stop_gddaq_recording()
-                self.gddaq_last_state = "CRASHED"
-            return
-        self.gddaq_dir_invalid_logged = False
-        run_dir, run_id = self.get_gddaq_run_dir()
-        if run_dir != self._gddaq_last_run_dir:
-            # New run has ownership even if its log/Start has not appeared yet.
-            self._stop_gddaq_recording()
-            self._gddaq_last_run_dir = run_dir
-            self._gddaq_last_parse = None
-            self._gddaq_log_error = None
-            self.gddaq_last_log_mtime = 0
-            self.gddaq_last_state = "IDLE"
-            self.gddaq_follow_stop_count = 0
-            self.gddaq_fin_stop_count = 0
-            self.gddaq_finished_since = None
-            self.gddaq_last_alive_time = None
-            self._start_error_key = None
-            self._set_save_status(f"GDDAQ: {run_id} waiting for Start...", 'blue')
 
-        proc_alive = self.is_gddaq_running()
-        if self.gddaq_proc_alive_last is not None and self.gddaq_proc_alive_last != proc_alive:
-            self.log_bus.log("INFO", "GDDAQ process " + ("detected" if proc_alive else "exited"))
-        self.gddaq_proc_alive_last = proc_alive
-        if not proc_alive:
-            if self.gddaq_last_state != "CRASHED":
-                self._stop_gddaq_recording()
-                self.gddaq_last_state = "CRASHED"
-                self.log_bus.log("WARNING", "GDDAQ process not found; recording stopped")
-            self._set_save_status("GDDAQ: process not found! Waiting for restart.", 'red')
+        alive = self.is_gddaq_running()
+        if self.gddaq_proc_alive_last is not None and self.gddaq_proc_alive_last != alive:
+            self.log_bus.log("INFO", "GDDAQ process " + ("detected" if alive else "exited"))
+        self.gddaq_proc_alive_last = alive
+        if not alive and self.gddaq_last_state != "CRASHED":
+            self._stop_gddaq_recording()
+            self.gddaq_last_state = "CRASHED"
+            self._gddaq_wait_for_activity = True
+            self.log_bus.log("WARNING", "GDDAQ process not found; recording stopped")
+
+        if not os.path.isdir(self.gddaq_search_dir):
+            self._status_unavailable("GDDAQ: data directory unavailable")
             return
+        run_dir, run_id = self.get_gddaq_run_dir()
         if run_dir is None:
+            if self._gddaq_last_run_dir and not os.path.isdir(self._gddaq_last_run_dir):
+                self._stop_gddaq_recording()
+                self._reset_log_tracking()
+            self._status_unavailable("GDDAQ: " + run_id)
             return
+        if run_dir != self._gddaq_last_run_dir:
+            self._stop_gddaq_recording()
+            self._reset_log_tracking(run_dir)
+            self._set_save_status(f"GDDAQ: {run_id} waiting for Start...", "blue")
+
         log_path = os.path.join(run_dir, "run.log")
+        previous = self._gddaq_last_parse
         try:
-            current_log_mtime = os.path.getmtime(log_path)
-        except OSError:
-            return
-        if current_log_mtime != self.gddaq_last_log_mtime or self._gddaq_last_parse is None:
-            try:
+            stat = os.stat(log_path)
+            signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            if signature != self._gddaq_log_signature or previous is None:
                 parsed = self.parse_gddaq_run_log(log_path)
-            except (OSError, UnicodeError) as e:
-                error = str(e)
-                if error != self._gddaq_log_error:
-                    self.log_bus.log("WARNING", "Cannot read GDDAQ run.log: " + error)
-                    self._gddaq_log_error = error
-                self._set_save_status("GDDAQ: cannot read run.log; retrying...", "red")
+                if parsed[0] is None:
+                    self._status_unavailable("GDDAQ: waiting for valid Start in run.log")
+                    return
+                self._gddaq_last_parse = parsed
+                self._gddaq_log_signature = signature
+            if not alive:
+                # Don't restart from a stale, unclosed Start when a new process appears.
+                self.gddaq_last_state = "CRASHED"
+                self._gddaq_wait_for_activity = True
+                self._gddaq_data_changed(run_dir, baseline=True)
+                self._set_save_status("GDDAQ: process not found! Waiting for restart.", "red")
                 return
-            if self._gddaq_log_error is not None:
-                self.log_bus.log("INFO", "GDDAQ run.log read recovered")
-                self._gddaq_log_error = None
-            self._gddaq_last_parse = parsed
-            self.gddaq_last_log_mtime = current_log_mtime
-        start_time, stop_time, stop_count = self._gddaq_last_parse
-        if start_time is None:
-            return
-        now = datetime.now()
-        self.gddaq_last_alive_time = now
-        if stop_time is None:
-            # Retry every poll when startup failed; no optimistic RUNNING assignment.
-            if self._start_gddaq_run(self.gddaq_search_dir, run_id):
-                self.gddaq_follow_stop_count = stop_count
-            else:
+            self._follow_log_segment(run_dir, run_id, previous)
+            self._status_recovered("GDDAQ")
+        except (OSError, UnicodeError) as e:
+            self._status_unavailable(f"GDDAQ: cannot read run.log or data files, retrying ({e})")
+
+    def _follow_log_segment(self, run_dir, run_id, previous):
+        start, stop, count = self._gddaq_last_parse
+        was_running = self.gddaq_last_state == "RUNNING"
+        new_stops = count - previous[2] if previous else 0
+        new_start = previous is not None and start != previous[0]
+        if was_running and (new_stops or new_start):
+            self._stop_gddaq_recording()
+            self.log_bus.log("INFO", f"GDDAQ: run {run_id} segment finished")
+        missed = new_stops > int(was_running)
+        if missed:
+            self.log_bus.log("WARNING", f"GDDAQ: missed restarted acquisition in run {run_id}")
+
+        if stop is None:
+            if (self._gddaq_wait_for_activity and not new_start and not new_stops
+                    and not self._gddaq_data_changed(run_dir)):
+                self._set_save_status("GDDAQ: waiting for a new Start or data activity", "orange")
+                return
+            self._gddaq_wait_for_activity = False
+            if not self._start_gddaq_run(self.gddaq_search_dir, run_id):
                 self.gddaq_last_state = "IDLE"
             return
 
-        if self.gddaq_last_state == "RUNNING":
-            if stop_count == self.gddaq_follow_stop_count:
-                return  # following a restarted acquisition; old Stop is not new
+        if was_running and not new_stops and not new_start:
+            # Following a restart detected from data growth; this Stop is old.
+            self._show_gddaq_running(int(run_id))
+            return
+
+        now = time.monotonic()
+        if self.gddaq_last_state != "FINISHED" or new_stops or new_start:
             self._stop_gddaq_recording()
             self.gddaq_last_state = "FINISHED"
-            self.gddaq_fin_stop_count = stop_count
             self.gddaq_finished_since = now
-            self.log_bus.log("INFO", f"GDDAQ: run {run_id} segment finished")
-            self._set_save_status(f"GDDAQ: Run {run_id} Finished", 'green')
+            self._gddaq_wait_for_activity = False
+            self._set_save_status(f"GDDAQ: Run {run_id} Finished", "green")
+            if missed:
+                self._set_save_status(f"GDDAQ: Run {run_id} missed a restarted acquisition!", "orange")
+            self._gddaq_data_changed(run_dir, baseline=True)
             return
-        if self.gddaq_last_state != "FINISHED":
-            self._stop_gddaq_recording()
-            self.gddaq_last_state = "FINISHED"
-            self.gddaq_fin_stop_count = stop_count
-            self.gddaq_finished_since = now
-            self._set_save_status(f"GDDAQ: Run {run_id} Finished", 'green')
-            return
-        if stop_count > self.gddaq_fin_stop_count:
-            self.log_bus.log("WARNING", f"GDDAQ: missed restarted acquisition in run {run_id} "
-                             "(too short or under one data-flush block)")
-            self.gddaq_fin_stop_count = stop_count
-            self.gddaq_finished_since = now
-            self._set_save_status(f"GDDAQ: Run {run_id} missed a restarted acquisition!", 'orange')
-        grace_ok = (self.gddaq_finished_since is None or
-                    (now - self.gddaq_finished_since).total_seconds() > self.gddaq_restart_grace)
-        if (grace_ok and self._gddaq_max_data_mtime(run_dir)
-                > current_log_mtime + self.gddaq_restart_eps):
+
+        # Absorb the tail of the old acquisition. Only later activity on a
+        # matching binary file can trigger a same-folder restart without Start.
+        in_grace = now - self.gddaq_finished_since < self.gddaq_restart_grace
+        if self._gddaq_data_changed(run_dir, baseline=in_grace):
             if self._start_gddaq_run(self.gddaq_search_dir, run_id):
-                self.gddaq_follow_stop_count = stop_count
                 self.log_bus.log("INFO", f"GDDAQ: run {run_id} restarted acquisition detected")
-            else:
-                self.gddaq_last_state = "FINISHED"
+        elif self._status_error:
+            self._set_save_status(f"GDDAQ: Run {run_id} Finished", "green")
 
     def _reset_gddaq_mem_tracking(self):
         self.gddaq_mem_last_note = None
@@ -2969,11 +2977,11 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # 状态监控标签
         self.status_label1 = ClickableLabel("STOP")
         self.status_label1.setFixedSize(80, 50) # 设置合适的大小
-        self.status_label1.clicked.connect(self.monitor1.clear_warning) # 点击清除警告
+        self.status_label1.clicked.connect(lambda: self._clear_channel_warning(self.monitor1))
         
         self.status_label2 = ClickableLabel("STOP")
         self.status_label2.setFixedSize(80, 50)
-        self.status_label2.clicked.connect(self.monitor2.clear_warning)
+        self.status_label2.clicked.connect(lambda: self._clear_channel_warning(self.monitor2))
 
         # 设置标签样式
         for label in [self.current1_label, self.current2_label, self.runtime_label, 
@@ -3048,8 +3056,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.ax2.tick_params(axis='y', labelcolor='#ff7f0e')
         
         # 创建两条线，分别绑定到不同的轴
-        self.line1, = self.ax.plot(self.x_data, self.y_data1, 'b-', color='#1f77b4', label='Channel 1', linewidth=2)
-        self.line2, = self.ax2.plot(self.x_data, self.y_data2, 'r-', color='#ff7f0e', label='Channel 2', linewidth=2)
+        self.line1, = self.ax.plot(self.x_data, self.y_data1, '-', color='#1f77b4', label='Channel 1', linewidth=2)
+        self.line2, = self.ax2.plot(self.x_data, self.y_data2, '-', color='#ff7f0e', label='Channel 2', linewidth=2)
         
         # 合并图例 (因为有两个轴，需要手动收集图例句柄)
         lines = [self.line1, self.line2]
@@ -3187,7 +3195,11 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # strip() 去除首尾空白, 避免创建文件名带空格的文件
         # (Strip whitespace: avoids filenames with stray spaces)
         self.filename = self.filename_input.text().strip()
-        
+        if (not os.path.basename(self.filename).strip() or os.path.isdir(self.filename)
+                or os.path.basename(self.filename).lower() == ".csv"):
+            self._data_file_error = "Please specify a CSV filename, not a directory."
+            return False
+
         # 确保文件名以.csv结尾
         if not self.filename.lower().endswith('.csv'):
             self.filename += '.csv'
@@ -3286,7 +3298,10 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         
         try:
             # 写入双通道数据
-            self.file_handle.write(f"{time_val:.1f},{runtime:.4f},{current1:.8e},{current2:.8e},{integral1:.4e},{integral2:.4e}\n")
+            timestamp = f"{time_val:.6f}".rstrip("0")
+            if timestamp.endswith("."):
+                timestamp += "0"
+            self.file_handle.write(f"{timestamp},{runtime:.4f},{current1:.8e},{current2:.8e},{integral1:.4e},{integral2:.4e}\n")
             self.file_handle.flush()  # 确保数据立即写入
         except Exception as e:
             error = f"{self.filename}: {e}"
@@ -3310,60 +3325,86 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             QMessageBox.critical(self, "Error", "Monitoring Not Running, No Data to Create Snapshot!")
             return
         
-        # 检查文件是否为空
-        if os.path.exists(self.filename) and os.path.getsize(self.filename) == 0:
-            QMessageBox.critical(self, "Error", "Data File is Empty, Cannot Create Snapshot!")
-            self.log_bus.log("WARNING", "Snapshot failed: data file empty")
-            return
-    
-        # 确保文件已刷新
-        if self.file_handle:
-            try:
-                self.file_handle.flush()
-                os.fsync(self.file_handle.fileno())
-            except Exception as e:
-                QMessageBox.warning(self, "Warning", f"Cannot Flush File Buffer: {str(e)}")
-        
-        # 获取当前时间戳
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        
-        # 构造快照文件名 (同一秒内重复创建时追加序号, 避免互相覆盖)
-        # (Build snapshot name; append a counter within the same second to
-        #  avoid overwriting an existing snapshot)
-        base_name, ext = os.path.splitext(self.filename)
-        if not ext:
-            ext = ".csv"
-        snapshot_file = f"{base_name}_snapshot_{timestamp}{ext}"
-        counter = 1
-        while os.path.exists(snapshot_file):
-            snapshot_file = f"{base_name}_snapshot_{timestamp}_{counter}{ext}"
-            counter += 1
-        
+        source = self.filename
+        handle = self.file_handle
+        session_id = self._session_id
         try:
-            # 复制主数据文件到快照文件
-            shutil.copyfile(self.filename, snapshot_file)
-            
-            # 在快照文件中添加元数据
-            # 直接使用运行时变量, 而非反解析 UI 标签文本 (与界面文案解耦)
-            # (Use the live values directly instead of re-parsing label text)
-            run_seconds = (time.monotonic() - self.start_monotonic
-                           if self.start_monotonic is not None else 0.0)
-            hh = int(run_seconds // 3600)
-            mm = int((run_seconds - hh * 3600) // 60)
-            ss = run_seconds - hh * 3600 - mm * 60
+            handle.flush()
+            os.fsync(handle.fileno())
+            recording = os.fstat(handle.fileno())
+            if not recording.st_size:
+                raise OSError("Data file is empty")
+        except (OSError, ValueError) as e:
+            self._write_error = f"{source}: snapshot flush failed: {e}"
+            self._set_save_status("Snapshot failed", "red")
+            self.log_bus.log("ERROR", self._write_error)
+            QMessageBox.critical(self, "Snapshot failed", self._write_error)
+            return False
+
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        base_name, ext = os.path.splitext(source)
+        prefix = f"{base_name}_snapshot_{timestamp}"
+        temp_path = None
+        try:
+            run_seconds = time.monotonic() - self.start_monotonic
+            hh, remainder = divmod(run_seconds, 3600)
+            mm, ss = divmod(remainder, 60)
             int1_str = f"{float(self.column_int1):.4e} mC"
             int2_str = f"{float(self.column_int2):.4e} mC"
-            with open(snapshot_file, 'a') as f:
-                # 添加空行分隔符
-                f.write("\n")
-                # 添加元数据
-                f.write(f"# Snapshot Creation Time (Local): {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime())}\n")
-                f.write(f"# Snapshot Creation Time (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
-                f.write(f"# Monitoring Run Time: {hh:02d} Hours {mm:02d} Minutes {ss:05.2f} Seconds\n")
-                f.write(f"# Channel 1 Integral Value: {int1_str}\n")
-                f.write(f"# Channel 2 Integral Value: {int2_str}\n")
-                f.write(f"# Snapshot Source File: {os.path.basename(self.filename)}\n")
-            
+            # Open before checking identity. A replaced pathname must never
+            # cause the snapshot to copy a different file.
+            with open(source, "rb") as src:
+                if not os.path.samestat(recording, os.fstat(src.fileno())):
+                    raise OSError("The active CSV was moved or replaced")
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(source)),
+                                                 delete=False) as dest:
+                    temp_path = dest.name
+                    shutil.copyfileobj(src, dest)
+                    if dest.tell() != recording.st_size:
+                        raise OSError("CSV size changed during snapshot")
+                    metadata = (
+                        f"\n# Snapshot Creation Time (Local): {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime())}\n"
+                        f"# Snapshot Creation Time (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
+                        f"# Monitoring Run Time: {int(hh):02d} Hours {int(mm):02d} Minutes {ss:05.2f} Seconds\n"
+                        f"# Channel 1 Integral Value: {int1_str}\n"
+                        f"# Channel 2 Integral Value: {int2_str}\n"
+                        f"# Snapshot Source File: {os.path.basename(source)}\n"
+                    )
+                    dest.write(metadata.encode("utf-8"))
+                    dest.flush()
+                    os.fsync(dest.fileno())
+
+            # Publish only a complete snapshot, never overwrite an earlier one.
+            counter = 0
+            while True:
+                suffix = f"_{counter}" if counter else ""
+                snapshot_file = f"{prefix}{suffix}{ext}"
+                try:
+                    if os.name == "nt":
+                        os.rename(temp_path, snapshot_file)
+                        temp_path = None
+                    else:
+                        try:
+                            os.link(temp_path, snapshot_file)
+                        except OSError as e:
+                            if e.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
+                                raise
+                            # FAT and some network shares lack hard links. Reserve
+                            # the name exclusively before publishing by rename.
+                            with open(snapshot_file, "xb"):
+                                pass
+                            try:
+                                os.replace(temp_path, snapshot_file)
+                                temp_path = None
+                            except OSError:
+                                os.remove(snapshot_file)
+                                raise
+                    break
+                except FileExistsError:
+                    counter += 1
+
+            self._set_save_status(f"Snapshot Status: Created {os.path.basename(snapshot_file)}", "blue")
+            self.log_bus.log("INFO", f"Snapshot created: {os.path.basename(snapshot_file)}")
             # 显示成功消息
             msg = QMessageBox(self)
             msg.setIcon(QMessageBox.Information)
@@ -3376,54 +3417,44 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             msg.setStandardButtons(QMessageBox.Ok)
             msg.exec_()
             
-            # 更新状态栏
-            self._set_save_status(f"Snapshot Status: Created {os.path.basename(snapshot_file)}", 'blue')
-            
-            print(f"Data Snapshot Created: {snapshot_file}")
-            self.log_bus.log("INFO", f"Snapshot created: {os.path.basename(snapshot_file)}")
             return True
-            
+
         except Exception as e:
-            error_msg = f"Snapshot Creation Failed: {str(e)}"
+            error_msg = f"Snapshot Creation Failed: {e}"
+            if self._session_id == session_id:
+                self._set_save_status(error_msg, "red")
+            self.log_bus.log("ERROR", error_msg)
             QMessageBox.critical(self, "Error", error_msg)
-            self._set_save_status(f"Snapshot Status: {error_msg}", 'red')
-            print(f"Failed to Create Data Snapshot: {e}")
-            self.log_bus.log("ERROR", f"Snapshot failed: {e}")
             return False
-        
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError as e:
+                    self.log_bus.log("WARNING", f"Cannot clean up temporary snapshot: {e}")
+
     def extract_number_from_filename(self, filename):
-        """从文件名中提取末尾的四位数字"""
-        # 仅移除末尾的 .csv 扩展名 (全局替换会破坏路径中间含 ".csv" 的目录名)
-        # (Strip only the trailing .csv; a global replace would corrupt paths
-        #  whose directory names contain ".csv")
-        if filename.lower().endswith('.csv'):
-            base_name = filename[:-4]
-        else:
-            base_name = filename
-        # 匹配末尾的四位数字
-        match = re.search(r'_(\d{4})$', base_name)
+        """提取下划线后的三至五位编号，保留完整路径前缀。"""
+        base_name = filename[:-4] if filename.lower().endswith(".csv") else filename
+        match = re.search(r"_(\d{3,5})\Z", base_name)
         if match:
-            return int(match.group(1)), base_name[:-5]  # 返回数字和前缀部分
+            return int(match[1]), base_name[:match.start()]
         return None, base_name
 
     def generate_next_filename(self, current_filename):
-        """生成下一个文件名"""
+        """普通模式保持编号位数，仅在回绕时跳过已有文件。"""
         number, prefix = self.extract_number_from_filename(current_filename)
-        if number is not None:
-            # 如果找到四位数字，递增
-            next_number = (number + 1) % 10000  # 确保不超过四位数
-            # 回绕 (9999->0000) 时跳过已存在的文件, 避免 append 模式
-            # 把新数据写进一万轮前的旧文件 (On wrap-around, skip existing
-            # files so append mode can't write into an ancient run)
-            if next_number < number:
-                while next_number != number and os.path.exists(f"{prefix}_{next_number:04d}.csv"):
-                    next_number = (next_number + 1) % 10000
-            next_filename = f"{prefix}_{next_number:04d}.csv"
-            return next_filename
-        else:
-            # 如果没有找到四位数字格式，保持原文件名不变
+        if number is None:
             return current_filename
-        
+
+        digits = current_filename[len(prefix) + 1:].partition(".")[0]
+        width = len(digits)
+        next_number = (number + 1) % (10 ** width)
+        if next_number == 0:
+            while next_number < number and os.path.exists(f"{prefix}_{next_number:0{width}d}.csv"):
+                next_number += 1
+        return f"{prefix}_{next_number:0{width}d}.csv"
+
     def switch_connection_mode(self, mode):
         """切换连接模式：串口 or 网络"""
         if self.run_stat:
@@ -3468,53 +3499,75 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         print(f"Switched to {mode} mode")
         self.log_bus.log("INFO", f"Connection mode switched to {mode}")
 
-    def send_data(self, channel):
-        """发送数据请求到指定通道"""
-        slave_address = 1
-        function_code = 3
-        start_address = 42
-        quantity = 2
-        
-        try:
-            request = build_request(slave_address, function_code, start_address, quantity)
+    def _reset_communication(self):
+        self._last_valid = {}
+        self._crc_since = {1: None, 2: None}
+        self._resync_until = {1: None, 2: None}
+        self.recv_warned_1 = self.recv_warned_2 = False
+        self.send_err_logged = {1: False, 2: False}
+        self.recv_err_logged = {1: False, 2: False}
+        self.crc_err_warned = {1: False, 2: False}
+        self._update_err_logged = False
 
+    def _configure_timeouts(self):
+        interval = self.update_interval / 1000.0
+        self._tcp_rx_timeout = max(0.01, min(0.1, interval))
+        # 8 request + 9 response bytes, 8N1, plus turnaround and USB latency.
+        serial_timeout = max(self._tcp_rx_timeout, 170 / self.baud_rate + 0.01)
+        for port in (self.serialport1, self.serialport2):
+            port.timeout = serial_timeout
+            port.write_timeout = 0.1
+
+    def _comm_status(self, channel, problem):
+        """Keep communication failures distinct from valid but unusable readings."""
+        warned = self.recv_warned_1 if channel == 1 else self.recv_warned_2
+        if problem is None:
+            if warned:
+                self.log_bus.log("INFO", f"Channel {channel}: data resumed")
+            self._last_valid[channel] = time.monotonic()
+            warned = False
+        else:
+            now = time.monotonic()
+            if not warned and now - self._last_valid[channel] >= 5.0:
+                self.log_bus.log("WARNING", f"Channel {channel}: {problem}")
+                warned = True
+        if channel == 1:
+            self.recv_warned_1 = warned
+        else:
+            self.recv_warned_2 = warned
+
+    def send_data(self, channel):
+        """Do not accept a response unless this channel sent a complete request."""
+        try:
+            request = build_request(1, 3, 42, 2)
             if self.connection_mode == "serial":
-                # 串口发送
-                if channel == 1:
-                    self.serialport1.write(request)
-                else:
-                    self.serialport2.write(request)
+                port = self.serialport1 if channel == 1 else self.serialport2
+                port.reset_input_buffer()
+                if port.write(request) != len(request):
+                    raise IOError("incomplete serial write")
             else:
-                # 网络发送
                 sock = self.socket1 if channel == 1 else self.socket2
-                if sock:
-                    # 发送前排空接收缓冲, 保证请求-响应严格配对, 避免读到上一轮
-                    # 迟到的响应帧 (陈旧数据 CRC 校验无法识别)
-                    # (Drain stale bytes before each request so every response
-                    #  matches its request — a late frame would otherwise shift
-                    #  the pairing undetectably)
-                    self._flush_tcp_rx(sock)
-                    sock.sendall(request)
-            # 发送成功, 清除该通道的 send 错误打印标志 (clear send debounce)
+                self._flush_tcp_rx(sock)
+                sock.sendall(request)
             self.send_err_logged[channel] = False
+            return True
         except Exception as e:
-            # 去抖: 断线期间每通道只打印/记录一次, send 成功后自动重置
-            # (Debounced: log once per channel until a send succeeds again)
             if not self.send_err_logged[channel]:
-                print(f"Failed to Send Request to Channel {channel}: {e}")
                 self.log_bus.log("WARNING", f"Channel {channel} send request failed: {e}")
                 self.send_err_logged[channel] = True
+            return False
 
     def _flush_tcp_rx(self, sock):
         """非阻塞排空 TCP 接收缓冲 (用于请求发送前与帧校验失败后的重新同步)
         Drain pending TCP RX bytes non-blocking (before requests / after bad frames)."""
         try:
             sock.settimeout(0)
-            while sock.recv(4096):
-                pass
-        except (BlockingIOError, OSError):
-            # 非阻塞 recv 无数据时抛 BlockingIOError, 属正常结束
-            # (BlockingIOError with no data pending is the normal exit)
+            # Limit draining even if a misconfigured server streams continuously.
+            for _ in range(16):
+                if not sock.recv(4096):
+                    raise ConnectionError("Connection closed by peer")
+            raise TimeoutError("TCP receive buffer did not drain")
+        except BlockingIOError:
             pass
         finally:
             try:
@@ -3540,8 +3593,12 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                     # 透传的Modbus RTU帧长度固定为9字节
                     # (地址1 + 功能1 + 字节数1 + 数据4 + CRC2 = 9)
                     # 超时随采样间隔动态调整 (timeout scales with the update interval)
-                    sock.settimeout(self._tcp_rx_timeout)
+                    deadline = time.monotonic() + self._tcp_rx_timeout
                     while len(response) < 9:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return None
+                        sock.settimeout(remaining)
                         chunk = sock.recv(9 - len(response))
                         if not chunk:
                             # 对端关闭连接 (peer closed the connection)
@@ -3559,28 +3616,13 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 # CRC/格式错误计数: 与超时无数据区分记录, 便于定位波特率/接线问题
                 # (Track CRC/format errors separately from timeouts: persistent
                 #  frame errors usually indicate baud-rate or wiring issues)
-                self.crc_err_count[channel] += 1
-                crc_warn_threshold = max(1, int(5000 / self.update_interval))
-                if self.crc_err_count[channel] >= crc_warn_threshold and not self.crc_err_warned[channel]:
+                now = time.monotonic()
+                if self._crc_since[channel] is None:
+                    self._crc_since[channel] = now
+                if now - self._crc_since[channel] >= 5.0 and not self.crc_err_warned[channel]:
                     self.log_bus.log("WARNING",
                         f"Channel {channel}: repeated frame CRC/format errors (check baud rate/wiring)")
                     self.crc_err_warned[channel] = True
-
-                # 校验失败: 清空接收缓冲, 丢弃残留错位字节以便重新同步
-                # (Invalid frame: flush the RX buffer to resynchronize)
-                try:
-                    if self.connection_mode == "serial":
-                        # 先短暂等待在途字节到达再清空 (~2个字符时间),
-                        # 否则仍在传输中的残留字节会随后到达并再次造成错位
-                        # (Wait for in-flight bytes before flushing, otherwise
-                        #  bytes still on the wire arrive later and re-misalign)
-                        time.sleep(0.02)
-                        port.reset_input_buffer()
-                    else:
-                        if sock:
-                            self._flush_tcp_rx(sock)
-                except Exception:
-                    pass
                 return None
 
             # 解析响应
@@ -3596,7 +3638,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self.recv_err_logged[channel] = False
             if self.crc_err_warned[channel]:
                 self.log_bus.log("INFO", f"Channel {channel}: frame format recovered")
-            self.crc_err_count[channel] = 0
+            self._crc_since[channel] = None
             self.crc_err_warned[channel] = False
             return hex2float(hex_str)
         except Exception as e:
@@ -3624,6 +3666,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
     def start_monitoring(self, source="manual"):
         """开始监控
         source: 'manual' / 'daq_master' / 'gddaq' — 标识触发来源, 用于日志"""
+        if self.run_stat or self._closing or self._helper_starting:
+            return
+        session_id = self._session_id
         # 联动模式下手动启动 = 收回所有权: 确认后先退出联动再启动, 取消则无事发生
         # (In link mode a manual start means taking back ownership: confirm,
         #  exit link mode, then start; cancelling is a no-op)
@@ -3632,7 +3677,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             reply = QMessageBox.question(self, "Confirm",
                 f"{mode_name} link mode is active.\n"
                 "Starting manually will exit link mode. Continue?")
-            if reply != QMessageBox.Yes:
+            if reply != QMessageBox.Yes or self.run_stat or self._session_id != session_id:
                 self.log_bus.log("INFO", "Manual start cancelled (link mode kept)")
                 return
             self._exit_active_daq_link("manual start")
@@ -3661,7 +3706,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # 防护: 双通道误配同一端口/地址会导致请求交错、数据错乱且极难排查
         # (Guard: both channels on the same port/address interleaves requests
         #  on one bus and corrupts data in ways that are hard to diagnose)
-        if not self.single_channel_mode and addr1 == addr2:
+        if (not self.single_channel_mode and
+                (addr1 == addr2 or (self.connection_mode == "serial" and
+                 os.path.normcase(os.path.realpath(addr1)) == os.path.normcase(os.path.realpath(addr2))))):
             self._report_start_error(source,
                 "Channel 1 and Channel 2 are configured with the same port/address!\n"
                 "Please use different ports, or enable Single Channel Mode.")
@@ -3670,6 +3717,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         try:
             if self.connection_mode == "serial":
                 # 串口模式
+                self._configure_timeouts()
                 self.serialport1.port = addr1
                 if self.serialport1.is_open: self.serialport1.close()
                 self.serialport1.open()
@@ -3694,6 +3742,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                     self.socket2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     self.socket2.settimeout(1.0)
                     self.socket2.connect((ip2, int(p2)))
+                    if self.socket1.getpeername() == self.socket2.getpeername():
+                        raise ValueError("Both channels use the same TCP endpoint")
 
         except Exception as e:
             # 回滚已建立的连接 (例如 socket1 已连上而 socket2 失败)
@@ -3712,6 +3762,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             return
         
         self.run_stat = True
+        self._session_id += 1
         self._start_error_key = None
         self.run_source = source  # 记录触发来源: DAQ 联动只自动停止自己启动的运行
         # 更新菜单状态
@@ -3755,14 +3806,15 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.start_time = self.get_time()
         self.start_monotonic = time.monotonic()
         self.last_sample_monotonic = self.start_monotonic
+        self._last_valid = {1: self.start_monotonic, 2: self.start_monotonic}
         self.column_int1 = Decimal('0.0')  # 重置通道1电荷量
         self.column_int2 = Decimal('0.0')  # 重置通道2电荷量
         self.last_current1 = None  # 重置通道1上次电流值
         self.last_current2 = None  # 重置通道2上次电流值
-        self.y_data1 = np.zeros(self.data_points)
-        self.y_data2 = np.zeros(self.data_points)
-        self.time_data = np.zeros(self.data_points)
-        
+        self._clear_measurement_display()
+        self.status_label1.set_status("INIT" if self.monitor1.enabled else "OFF")
+        self.status_label2.set_status("INIT" if self.monitor2.enabled and not self.single_channel_mode else "OFF")
+
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
 
@@ -3786,8 +3838,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.log_bus.log("INFO", f"Monitoring started ({source})")
     
     def _close_connections(self):
-        """关闭串口与网络连接 (供启动失败回滚使用; stop_monitoring 有自己的关闭流程)
-        Close serial ports and TCP sockets (used by start-failure rollback)."""
+        """Close serial ports and sockets on normal stop or startup rollback."""
         # 关闭串口
         if self.serialport1.is_open:
             try:
@@ -3833,7 +3884,12 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # (Manual stop during a linked run takes back ownership: confirm when
         #  the external DAQ is still acquiring; cancelling keeps the run)
         if source == "manual" and self.active_daq_mode is not None:
-            if not self._confirm_manual_override_stop():
+            session_id = self._session_id
+            confirmed = self._confirm_manual_override_stop()
+            if not self.run_stat or self._session_id != session_id:
+                self.log_bus.log("INFO", "Recording changed during confirmation, ignoring manual stop")
+                return
+            if not confirmed:
                 self.log_bus.log("INFO", "Manual stop cancelled (run continues)")
                 return
 
@@ -3842,56 +3898,16 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.status_label1.set_status("STOP")
         self.status_label2.set_status("STOP")
 
+        # 手动停止联动采集时，文件名仍由启动本轮的 DAQ 决定。
+        manual_run = self.run_source == "manual"
         self.run_stat = False
         self.run_source = None  # 运行结束, 清除触发来源
         self.gddaq_recording_run = None
         self.timer.stop()  # 先停定时器，防止继续调用 send/recv
 
-        # 重置 recv 去抖计数器 (Reset recv debounce counters)
-        self.recv_none_count_1 = 0
-        self.recv_none_count_2 = 0
-        self.recv_warned_1 = False
-        self.recv_warned_2 = False
-        # 重置 send/recv 异常打印去抖标志 (Reset send/recv error debounce flags)
-        self.send_err_logged = {1: False, 2: False}
-        self.recv_err_logged = {1: False, 2: False}
-        # 重置 CRC/帧格式错误去抖状态 (Reset CRC/format error debounce state)
-        self.crc_err_count = {1: 0, 2: 0}
-        self.crc_err_warned = {1: False, 2: False}
-        # 重置顶层异常打印去抖标志 (Reset the top-level error debounce flag)
-        self._update_err_logged = False
+        self._reset_communication()
 
-        # 关闭串口
-        if self.serialport1.is_open:
-            try:
-                self.serialport1.close()
-                print("Serial Port 1 Closed")
-            except Exception as e:
-                print(f"Failed to Close Serial Port 1: {e}")   
-
-        if self.serialport2.is_open:
-            try:
-                self.serialport2.close()
-                print("Serial Port 2 Closed")
-            except Exception as e:
-                print(f"Failed to Close Serial Port 2: {e}")
-
-        # 关闭网络连接
-        if self.socket1:
-            try:
-                self.socket1.close()
-                print("Socket 1 Closed")
-            except Exception:
-                pass
-            self.socket1 = None
-            
-        if self.socket2:
-            try:
-                self.socket2.close()
-                print("Socket 2 Closed")
-            except Exception:
-                pass
-            self.socket2 = None        
+        self._close_connections()
 
         # 关闭数据文件
         self.close_data_file()
@@ -3943,23 +3959,14 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self.alarm_timer.stop()
             self.alarm_active = False
         
-        # 自动更新文件名为下一个序号
-        current_filename = self.filename_input.text().strip()
-        if not current_filename:
-            current_filename = self.filename
-        
-        next_filename = self.generate_next_filename(current_filename)
-        self.filename_input.setText(next_filename)
-        self.filename = next_filename
-        
-        print(f"Monitoring Stopped")
+        if manual_run:
+            self.filename = self.generate_next_filename(self.filename)
+            self.filename_input.setText(self.filename)
+
+        print("Monitoring Stopped")
         self.log_bus.log("INFO", f"Monitoring stopped ({source})")
 
-        # 手动停止后退出联动模式: 被截断的联动运行若保持联动, 后续 DAQ 信号
-        # (mtime 已错过) 会被静默漏掉, 造成数据断层 (见单一所有权原则)
-        # (Exit link mode after a manual stop: keeping the link after a
-        #  truncated run would silently miss subsequent DAQ signals — the
-        #  mtime-based START has already fired — causing data gaps)
+        # Manual stop exits link mode so the next poll cannot restart the same run.
         if source == "manual" and self.active_daq_mode is not None:
             self._exit_active_daq_link("manual stop")
 
@@ -3996,6 +4003,27 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Cannot Open Folder: {str(e)}")
             self.log_bus.log("WARNING", f"Cannot open folder: {e}")
+
+    def _clear_measurement_display(self):
+        self.current1_label.setText(f"Channel 1 Current: --- {self.unit_ch1}")
+        unit2 = "(Disabled)" if self.single_channel_mode else self.unit_ch2
+        self.current2_label.setText(f"Channel 2 Current: --- {unit2}")
+        self.integral1_label.setText("Channel 1 Integral: --- mC")
+        self.integral2_label.setText("Channel 2 Integral: --- mC")
+        self.runtime_label.setText("Run Time: ---")
+        self.timestamp_label.setText("Last Update Time (Local): ---")
+        self.utc_timestamp_label.setText("UTC Timestamp: ---")
+        self.y_data1.fill(0)
+        self.y_data2.fill(0)
+        self.time_data.fill(0)
+        self.line1.set_ydata(self.y_data1)
+        self.line2.set_ydata(self.y_data2)
+        self.line2.set_visible(not self.single_channel_mode)
+        self.ax2.set_visible(not self.single_channel_mode)
+        self.hover_annotation1.set_visible(False)
+        self.hover_annotation2.set_visible(False)
+        self.ax.set_xticks([])
+        self.canvas.draw_idle()
 
     def set_channel_units(self):
         """设置两个通道的单位"""
@@ -4035,15 +4063,12 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         
         dialog.setLayout(layout)
         
-        if dialog.exec_() == QDialog.Accepted:
+        if dialog.exec_() == QDialog.Accepted and not self.run_stat:
             self.unit_ch1 = combo1.currentText()
             self.unit_ch2 = combo2.currentText()
             
-            # 更新 UI 上的标签
-            self.current1_label.setText(f"Channel 1 Current: --- {self.unit_ch1}")
-            if not self.single_channel_mode:
-                self.current2_label.setText(f"Channel 2 Current: --- {self.unit_ch2}")
-            
+            self._clear_measurement_display()
+
             # 更新绘图轴标签
             self.ax.set_ylabel(f'Channel 1 Current ({self.unit_ch1})', color='#1f77b4', fontweight='bold')
             self.ax2.set_ylabel(f'Channel 2 Current ({self.unit_ch2})', color='#ff7f0e', fontweight='bold')
@@ -4068,21 +4093,12 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             1                # 步长
         )
         
-        if ok and interval != current_interval:
+        if ok and not self.run_stat and interval != current_interval:
             # 更新间隔值
             self.update_interval = interval
             self.monitor1.update_params(self.update_interval)
             self.monitor2.update_params(self.update_interval)
-            # 串口读超时随间隔调整 (10~100ms): 避免小间隔且设备无响应时
-            # 每次 read 阻塞 100ms×2通道 导致 UI 冻结
-            # (Scale the serial read timeout with the interval, clamped to
-            #  10-100ms, so small intervals don't stall the UI when a device
-            #  stops responding)
-            serial_timeout = max(0.01, min(0.1, interval / 1000.0))
-            self.serialport1.timeout = serial_timeout
-            self.serialport2.timeout = serial_timeout
-            # TCP 接收超时同步调整 (Sync the TCP recv timeout as well)
-            self._tcp_rx_timeout = serial_timeout
+            self._configure_timeouts()
 
             # 重启数据定时器使新间隔生效 (timer 自 __init__ 起始终活跃, 无论是否在监控)
             # (Restart the always-active data timer with the new interval)
@@ -4124,11 +4140,12 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             False # False 表示不可编辑，只能从列表中选
         )
         
-        if ok and item:
+        if ok and item and not self.run_stat:
             self.baud_rate = int(item)
             # 更新串口对象的配置
             self.serialport1.baudrate = self.baud_rate
             self.serialport2.baudrate = self.baud_rate
+            self._configure_timeouts()
             
             QMessageBox.information(
                 self, 
@@ -4157,6 +4174,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             # 设置应用后，立即更新 Monitor 的采样率参数 (以防窗口时间改变)
             self.monitor1.update_params(self.update_interval)
             self.monitor2.update_params(self.update_interval)
+            if self.run_stat:
+                self._refresh_indicators()
             print(f"Monitor settings updated. Alarm sound: {'on' if self.alarm_enabled else 'off'}.")
             self.log_bus.log("INFO", "Status monitor settings applied")
 
@@ -4214,7 +4233,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         dialog.setLayout(layout)
         
         # 如果用户点击了OK
-        if dialog.exec_() == QDialog.Accepted:
+        if dialog.exec_() == QDialog.Accepted and not self.run_stat:
             # 计算并保存通道1阈值 (转换为 mA)
             val1 = spin1.value()
             unit1 = combo1.currentText()
@@ -4233,6 +4252,18 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                                   f"Filter Thresholds Set:\n"
                                   f"Ch1: {self.limit_ch1_ma} mA\n"
                                   f"Ch2: {self.limit_ch2_ma} mA")
+
+    def _clear_channel_warning(self, monitor):
+        if self.run_stat:
+            monitor.clear_warning()
+            self._refresh_indicators()
+
+    def _refresh_indicators(self):
+        state1 = self.monitor1.warning_state if self.monitor1.enabled else "OFF"
+        state2 = self.monitor2.warning_state if self.monitor2.enabled and not self.single_channel_mode else "OFF"
+        self.status_label1.set_status(state1)
+        self.status_label2.set_status(state2)
+        self.update_alarm_state(state1, state2)
 
     def on_alarm_tick(self):
         """ZERO 报警音定时器回调：每3秒响一次"""
@@ -4471,6 +4502,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 return None
             dist = np.hypot((x_mouse - self.x_data) / x_range,
                             (y_mouse - y_data) / y_range)
+            dist[self.time_data <= 0] = np.inf
             idx = int(np.argmin(dist))
             return float(dist[idx]), idx
 
@@ -4682,6 +4714,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
 
     def closeEvent(self, event):
         """关闭事件，确保资源被正确释放"""
+        self._closing = True
         self._dismiss_pulse_reminder()
         # 停止 DAQ/GDDAQ 轮询定时器 (Stop DAQ/GDDAQ polling timers)
         self.daq_timer.stop()
@@ -4702,100 +4735,50 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             return
         
         try:
-            # 1. 发送请求
-            self.send_data(1)
-            if not self.single_channel_mode:
-                self.send_data(2)
-            
-            # 2. 接收数据 (这里获取的是对应单位的原始数值)
-            current1 = self.recv_data(1)
-            
-            if not self.single_channel_mode:
-                current2 = self.recv_data(2)
-            else:
-                current2 = 0.0
-            
-            # 检查数据有效性 + recv 连续无响应去抖 (每通道独立维护)
-            # (Debounce recv timeouts per channel: ~5s no data -> WARNING; resumed -> INFO)
-            # 下限为1而非50: 慢采样间隔(如5000ms)下50次意味着250秒才告警
-            # (Floor of 1, not 50: with slow intervals 50 ticks = 250s delay)
-            recv_warn_threshold = max(1, int(5000 / self.update_interval))
+            # A Modbus RTU response has no transaction ID. After a failed exchange
+            # allow a quiet period before flushing and sending the next request.
+            channels = (1,) if self.single_channel_mode else (1, 2)
+            sent = set()
+            for channel in channels:
+                until = self._resync_until[channel]
+                if until is not None and time.monotonic() < until:
+                    continue
+                self._resync_until[channel] = None
+                if self.send_data(channel):
+                    sent.add(channel)
 
-            # 通道1校验, 独立于通道2 (Channel 1 check, independent of CH2)
-            ch1_ok = current1 is not None
-            if ch1_ok:
-                if self.recv_warned_1:
-                    self.log_bus.log("INFO", "Channel 1: data resumed")
-                self.recv_none_count_1 = 0
-                self.recv_warned_1 = False
-            else:
-                self.recv_none_count_1 += 1
-                if self.recv_none_count_1 >= recv_warn_threshold and not self.recv_warned_1:
-                    self.log_bus.log("WARNING",
-                        "Channel 1: no data for ~5s (connection issue?)")
-                    self.recv_warned_1 = True
+            values = {1: None, 2: 0.0}
+            currents = {1: None, 2: 0.0}
+            for channel in channels:
+                raw = self.recv_data(channel) if channel in sent else None
+                unit = self.unit_ch1 if channel == 1 else self.unit_ch2
+                limit = self.limit_ch1_ma if channel == 1 else self.limit_ch2_ma
+                problem = None
+                if raw is None:
+                    if self._resync_until[channel] is None:
+                        self._resync_until[channel] = time.monotonic() + 0.1
+                    problem = "no data for ~5s (connection issue?)"
+                else:
+                    value = raw * self.unit_factors[unit]
+                    if not math.isfinite(value) or (limit > 0 and above_threshold(abs(value), limit)):
+                        problem = "invalid or over-limit readings for ~5s (check units and limits)"
+                    else:
+                        values[channel], currents[channel] = raw, value
+                if problem:
+                    currents[channel] = None
+                self._comm_status(channel, problem)
 
-            # 通道2校验, 独立于通道1 (Channel 2 check, independent of CH1)
-            if self.single_channel_mode:
-                ch2_ok = True
-            elif current2 is not None:
-                if self.recv_warned_2:
-                    self.log_bus.log("INFO", "Channel 2: data resumed")
-                self.recv_none_count_2 = 0
-                self.recv_warned_2 = False
-                ch2_ok = True
-            else:
-                self.recv_none_count_2 += 1
-                if self.recv_none_count_2 >= recv_warn_threshold and not self.recv_warned_2:
-                    self.log_bus.log("WARNING",
-                        "Channel 2: no data for ~5s (connection issue?)")
-                    self.recv_warned_2 = True
-                ch2_ok = False
-
-            # 任一所需通道无数据则丢弃本帧 (CSV 行要求双通道数据对齐),
-            # 但两通道的去抖状态已在上方各自更新, 互不影响
-            # (Drop the frame if any required channel has no data — CSV rows need
-            #  both channels aligned — but each channel's debounce state was
-            #  updated independently above)
-            if not ch1_ok or not ch2_ok:
-                # 中断期间不计入积分: 推进单调时钟基线并断开梯形基线,
-                # 防止恢复后 delta_t 跨越中断期导致电荷虚增
-                # (Skip integration across the gap: bump the monotonic time and reset the
-                #  trapezoid baseline so no phantom charge accumulates on recovery)
-                self.last_sample_monotonic = time.monotonic()
-                self.last_current1 = None
-                self.last_current2 = None
+            if None in currents.values():
+                # No valid pair means no evidence for either current in this interval.
+                self.last_sample_monotonic = None
+                self.last_current1 = self.last_current2 = None
+                self.monitor1.missing_sample()
+                self.monitor2.missing_sample()
                 return
-            
-            # 3. 数据转换：将原始读数转换为 mA，用于积分计算和文件保存
-            factor1 = self.unit_factors[self.unit_ch1]
-            current1_ma = current1 * factor1
-            
-            if not self.single_channel_mode:
-                factor2 = self.unit_factors[self.unit_ch2]
-                current2_ma = current2 * factor2
-            else:
-                current2_ma = 0.0
-            
-            # 简单过滤: 双向限幅 + NaN/Inf 检查, 各通道独立判断
-            # (Validity filter: two-sided limit + NaN/Inf check, per channel)
-            # 阈值<=0 表示禁用该通道的过滤 (limit <= 0 disables the filter)
-            invalid_ch1 = (math.isnan(current1_ma) or math.isinf(current1_ma)
-                           or (self.limit_ch1_ma > 0 and abs(current1_ma) > self.limit_ch1_ma))
-            invalid_ch2 = (math.isnan(current2_ma) or math.isinf(current2_ma)
-                           or (self.limit_ch2_ma > 0 and abs(current2_ma) > self.limit_ch2_ma))
-            if invalid_ch1 or invalid_ch2:
-                # 指明无效通道 (Report which channel is invalid)
-                if invalid_ch1:
-                    print(f"Invalid Current Ch1 (mA): {current1_ma}, Skipping Frame")
-                if invalid_ch2:
-                    print(f"Invalid Current Ch2 (mA): {current2_ma}, Skipping Frame")
-                # 被过滤期间同样不计入积分 (skip integration across the gap)
-                self.last_sample_monotonic = time.monotonic()
-                self.last_current1 = None
-                self.last_current2 = None
-                return
-            
+
+            current1, current2 = values[1], values[2]
+            current1_ma, current2_ma = currents[1], currents[2]
+
             # 获取当前时间
             now = self.get_time()
             sample_monotonic = time.monotonic()

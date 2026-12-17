@@ -983,7 +983,7 @@ body {padding: 2em;}
   <div class="markdown-body">
     <h1>电流实时监控系统使用教程</h1>
 <p>本教程介绍 <code>cur_raw.py</code> 的操作方法，包括连接电流表、记录数据、设置状态提醒，以及与 DAQ 数据获取程序联动。</p>
-<p>作者：Z.C. Zhang。本文修订于 2026 年 9 月 24 日。</p>
+<p>作者：Z.C. Zhang。本文修订于 2026 年 12 月 17 日。</p>
 <p>首次使用时，请先按“使用教程”完成一次手动采集，确认连接、单位和保存位置正确，再根据需要配置额外功能。</p>
 <h2>使用教程</h2>
 <h3>1. 连接电流表</h3>
@@ -1033,7 +1033,7 @@ body {padding: 2em;}
 <p>确认设备名后，按 <code>Ctrl+C</code> 结束查看，再将完整路径填入程序。如果系统提示无权读取内核日志，可使用 <code>sudo dmesg -w</code>。</p>
 <h3>4. 核对单位和采集参数</h3>
 <p>开始采集前，打开 <strong>Run → Set Channel Units</strong>，为每个通道选择电流表实际输出的单位：<code>mA</code>、<code>μA</code> 或 <code>nA</code>。单位设置会影响读数换算和电荷积分，必须与电流表一致。</p>
-<p>串口波特率默认为 <strong>9600</strong>。如果设备使用其他波特率，请通过 <strong>Run → Set Baud Rate</strong> 修改。读取间隔默认为 <strong>100 ms</strong>，可在 <strong>Run → Set Update Interval</strong> 中调整。</p>
+<p>串口波特率默认为 <strong>9600</strong>。如果设备使用其他波特率，请通过 <strong>Run → Set Baud Rate</strong> 修改。读取间隔默认为 <strong>100 ms</strong>，可在 <strong>Run → Set Update Interval</strong> 中调整。实际采样速度还受仪表响应时间和通信速率限制。</p>
 <h3>5. 设置数据保存位置</h3>
 <p>在 <strong>Save File Name</strong> 中填写 CSV 文件的路径和名称，也可以使用浏览按钮选择位置。默认文件名为 <code>Run_0000.csv</code>；未指定目录时，文件保存在程序的当前工作目录中，该目录不一定是脚本所在目录。</p>
 <p>如果同名文件已经存在，可通过 <strong>File Mode</strong> 选择保存方式：</p>
@@ -1048,7 +1048,8 @@ body {padding: 2em;}
 <p>曲线使用各通道所选的电流单位，电荷积分统一以 <strong>mC</strong> 显示。将鼠标悬停在曲线上，可以查看数据点的信息。</p>
 <h3>7. 停止监控并开始下一轮</h3>
 <p>点击 <strong>Stop Monitoring</strong>，或按 <code>Ctrl+T</code>。程序会停止读取并关闭数据文件，随后恢复可修改的设置。</p>
-<p>如果文件名在 <code>.csv</code> 前以“下划线＋四位数字”结尾，停止后输入框中的编号会自动加 1。例如，<code>Run_0000.csv</code> 会变为 <code>Run_0001.csv</code>。不符合这一格式的文件名保持不变。</p>
+<p>普通模式下，如果文件名在 <code>.csv</code> 前以下划线和三至五位数字结尾，停止监控后，输入框中的编号会自动加 1，位数保持不变。例如，<code>Run_099.csv</code> 变为 <code>Run_100.csv</code>，<code>Run_0099.csv</code> 变为 <code>Run_0100.csv</code>，<code>Run_00099.csv</code> 变为 <code>Run_00100.csv</code>。其他格式的文件名保持不变。</p>
+<p>当编号达到当前位数的最大值时，程序会从零重新开始。例如，<code>999</code> 之后是 <code>000</code>，<code>9999</code> 之后是 <code>0000</code>，<code>99999</code> 之后是 <code>00000</code>。只有重新从零开始时，程序才会跳过已有的同名文件。</p>
 <p>开始下一轮前，请重新确认文件名和保存模式，再点击 <strong>Start Monitoring</strong>。每次启动都会重新计算本次运行时间和累计电荷；即使追加到同一文件，也不会接着上一轮的积分值累加。</p>
 <h2>额外功能</h2>
 <h3>保存快照与查看数据文件</h3>
@@ -1088,11 +1089,11 @@ body {padding: 2em;}
 
 
 
-<table><thead><tr><th>列名</th><th>含义</th></tr></thead><tbody><tr><td><code>UTC Timestamp</code></td><td>Unix 时间戳，单位为秒</td></tr><tr><td><code>Run Time (Seconds)</code></td><td>本次监控启动后的运行时间，单位为秒</td></tr><tr><td><code>Channel 1 Current (mA)</code></td><td>通道 1 电流</td></tr><tr><td><code>Channel 2 Current (mA)</code></td><td>通道 2 电流；单通道模式下为 0</td></tr><tr><td><code>Channel 1 Integral (mC)</code></td><td>通道 1 本次运行的累计电荷</td></tr><tr><td><code>Channel 2 Integral (mC)</code></td><td>通道 2 本次运行的累计电荷；单通道模式下为 0</td></tr></tbody></table>
+<table><thead><tr><th>列名</th><th>含义</th></tr></thead><tbody><tr><td><code>UTC Timestamp</code></td><td>Unix 时间戳，单位为秒，最多保留 6 位小数</td></tr><tr><td><code>Run Time (Seconds)</code></td><td>本次监控启动后的运行时间，单位为秒</td></tr><tr><td><code>Channel 1 Current (mA)</code></td><td>通道 1 电流</td></tr><tr><td><code>Channel 2 Current (mA)</code></td><td>通道 2 电流；单通道模式下为 0</td></tr><tr><td><code>Channel 1 Integral (mC)</code></td><td>通道 1 本次运行的累计电荷</td></tr><tr><td><code>Channel 2 Integral (mC)</code></td><td>通道 2 本次运行的累计电荷；单通道模式下为 0</td></tr></tbody></table>
 <p>文件中以 <code>#</code> 开头的行是会话或快照说明。使用数据分析软件导入时，应将这些行作为注释跳过。</p>
 <h3>过滤异常电流读数</h3>
 <p>打开 <strong>Run → Set Current Threshold</strong>，为每个通道设置电流上限，并选择阈值单位。程序会将读数和阈值统一换算为 mA 后比较：电流绝对值超过上限时，该次读数会被丢弃。</p>
-<p>过滤以一次采集的整组数据为单位。在双通道模式下，只要任一通道读数无效，本次两个通道的数据都不会显示、写入文件或参与积分，以保持 CSV 中的双通道数据对齐。</p>
+<p>过滤以一次采集的整组数据为单位。在双通道模式下，只要任一通道读数无效，本次两个通道的数据都不会显示、写入文件或参与积分，以保持 CSV 中的双通道数据对齐。通信失败或读数被过滤后，恢复的第一组有效读数会写入 CSV，并作为下一次积分的起点。缺测区间不补算电荷。</p>
 <p>阈值设为 <strong>0</strong> 表示关闭该通道的幅值上限过滤；<code>NaN</code>、<code>Inf</code> 等无效数值仍会被丢弃。</p>
 <h3>设置状态指示灯和报警音</h3>
 <p>主界面中，每个通道的电流读数旁都有状态指示灯。它根据采集到的有效读数判断信号状态：</p>
@@ -1171,17 +1172,18 @@ body {padding: 2em;}
 <p>设置电流阈值时，请留意输入框标示的单位。程序内部会将这些阈值换算为 mA 保存。</p>
 <p><strong>监测脉冲信号</strong></p>
 <p>对于周期性脉冲，正常的低电平阶段也可能接近零。此时可勾选 <strong>Pulse Mode</strong>，跳过 PEAK、DROP 检测，只在电流绝对值持续低于 <strong>Zero Threshold</strong>、且时间超过 <strong>Zero Timeout</strong> 时触发 ZERO。</p>
-<p><strong>Zero Timeout</strong> 默认是 <strong>3.0 秒</strong>，仅在脉冲模式下生效。设置时，应使其长于正常脉冲的低电平持续时间，避免把正常间隔误判为信号丢失。</p>
+<p><strong>Zero Timeout</strong> 默认是 <strong>3.0 秒</strong>，仅在脉冲模式下生效。设置时，应使其长于正常脉冲的低电平持续时间，避免把正常间隔误判为信号丢失。切换到脉冲模式或从缺测中恢复时，程序会重新计时。</p>
 <h3>开启打脉冲提醒</h3>
 <p>通过 <strong>Run → Pulse Reminder</strong> 或 <code>Ctrl+Shift+P</code> 开启、关闭打脉冲提醒，默认关闭。这项功能用于提醒操作人员施加脉冲，与状态监控中的 <strong>Pulse Mode</strong> 分别设置。</p>
 <p>若在启动监控前开启提醒，程序会在开始监控约 10 秒后弹出提示。可以选择 <strong>No More in This Run</strong>，取消本轮后续提醒；也可以选择 <strong>Remind in 5 Minutes</strong>，在 5 分钟后再次提醒。提醒窗口打开时，采集仍会继续。</p>
 <h3>与 DAQ 数据获取程序联动</h3>
 <p>联动功能让电流监控跟随外部数据获取程序自动启停，并按轮次命名保存文件。使用前，请先完成电流表连接测试和单位设置。</p>
 <p>在 <strong>Run → Connect to DAQ</strong> 中选择 <strong>DAQ_Master</strong> 或 <strong>GDDAQ</strong>。两种联动互斥，同一时间只能启用一种；均不启用时，使用前文介绍的手动采集方式。</p>
-<p>联动期间，保存路径和文件名由外部轮次信息决定，会替代 <strong>Save File Name</strong> 中手动填写的内容。</p>
+<p>联动期间，保存路径和文件名由外部轮次信息决定，会替代 <strong>Save File Name</strong> 中手动填写的内容。程序按外部轮号的数值命名，不足四位时在前面补零，超过四位时保留完整数值。停止联动采集时，输入框中的编号不会自动加 1。</p>
+<p>从 v1.1.2 开始，联动记录第 48 轮时使用 <code>run_0048.csv</code>。旧版生成的 <code>run_00048.csv</code> 会保留在原处，程序不会自动重命名或合并文件。</p>
 <h4>使用 DAQ_Master 联动</h4>
-<p>选择 <strong>DAQ_Master</strong>，与 “DAQ_Master for BNU LAMBDA” 联动。程序会监测 <code>/tmp/daq_status.txt</code> 的变化，根据其中的状态自动启停。</p>
-<p>电流数据按轮次名和编号命名，保存在 DAQ 的 ROOT 数据文件所在目录下的 <code>current_data/</code> 文件夹中。例如，轮次名为 <code>run</code>、编号为 <code>180</code> 时，电流文件名为 <code>run_00180.csv</code>。</p>
+<p>选择 <strong>DAQ_Master</strong>，与 “DAQ_Master for BNU LAMBDA” 联动。程序会监测 <code>/tmp/daq_status.txt</code> 的变化，根据其中的状态自动启停。启用联动时如果文件已经标记 RUNNING，程序会从当前轮次开始记录。请先确认状态文件仍由正在运行的 DAQ_Master 更新。若状态文件暂时不可读，程序会提示并继续当前记录。若收到无效轮号，程序会停止写入原文件，等待有效状态。</p>
+<p>电流数据按轮次名和编号命名，保存在 DAQ 的 ROOT 数据文件所在目录下的 <code>current_data/</code> 文件夹中。例如，轮次名为 <code>run</code>、编号为 <code>180</code> 时，电流文件名为 <code>run_0180.csv</code>。</p>
 <p>如果没有响应，请确认所用 DAQ_Master 版本支持更新 <code>/tmp/daq_status.txt</code>，并检查文件是否随取数状态变化。文件格式见文末附录。</p>
 <h4>配置 GDDAQ 联动</h4>
 <p>启用 <strong>GDDAQ</strong> 前，先打开 <strong>Run → Connect to DAQ → GDDAQ Settings...</strong>，完成以下设置：</p>
@@ -1219,11 +1221,11 @@ body {padding: 2em;}
 <ul>
 <li>检测到有效 <code>Start:</code> 记录且进程存在时，自动启动电流监控。</li>
 <li>检测到后续 <code>Stop</code> 记录时，自动停止由联动启动的电流监控。</li>
-<li>检测到进程退出时，停止联动记录，显示红色异常提示，并等待 GDDAQ 恢复。</li>
+<li>检测到进程退出时，停止联动记录，显示红色异常提示，并等待 GDDAQ 恢复。进程重启后，若原日志只留下旧的 Start，程序会等待新 Start 或本轮数据文件继续写入。</li>
 </ul>
 <p>如果自动启动失败，例如串口被占用，程序会在后续轮询中重试。具体原因会显示在状态栏，并写入日志；相同错误不会持续重复刷屏。</p>
-<p><strong>在同一轮次文件夹中重新开始取数时，需要留意检测延迟。</strong> GDDAQ 可能不会再次写入 <code>Start:</code>，程序因而需要通过“数据文件比 <code>run.log</code> 更新”来识别重启。</p>
-<p>这种检测依赖数据写入磁盘，可能延迟约一个数据写盘周期。如果某段取数很短，未产生可识别的文件更新，该段可能漏记；检测到可能漏记的情况时，程序会显示橙色提示，并记录 WARNING。</p>
+<p><strong>在同一轮次文件夹中重新开始取数时，需要留意检测延迟。</strong> GDDAQ 可能不会再次写入 <code>Start:</code>，这时程序只检查当前轮号的二进制数据文件，例如 <code>data_R0048_M00.bin</code>。检测到 Stop 后的前 10 秒内，程序将观察到的写入视为收尾。之后发现新的非空数据文件或已有文件继续增长，才会重新开始记录。</p>
+<p>如果短暂重启只在这 10 秒内写入数据，该段可能漏记。检测到额外的 Stop 时，程序会在日志中记录 WARNING。若 <code>run.log</code> 暂时不可读且进程仍在，程序会提示并继续当前记录。</p>
 <h4>GDDAQ：通过进程内存检测状态</h4>
 <p>选择 <strong>Process Memory (root)</strong> 后，程序会通过辅助子进程，每秒读取一次 GDDAQ 的运行状态、轮次号和数据目录。</p>
 <p>启用联动时会弹出密码框，请输入 sudo 密码，用于以 root 权限启动内存读取辅助进程。密码仅用于本次认证，不会被保存或记录。</p>
@@ -1246,7 +1248,7 @@ body {padding: 2em;}
 </span><span class="code-line line-number" line="3">│   └── 0048/
 </span><span class="code-line line-number" line="4">│       └── run.log
 </span><span class="code-line line-number" line="5">└── CurrentData/
-</span><span class="code-line line-number" line="6">    └── run_00048.csv             ← 电流数据
+</span><span class="code-line line-number" line="6">    └── run_0048.csv              ← 电流数据
 </span></code></pre>
 <p>内存方式优先使用从 GDDAQ 读取的数据目录。旧版日志方式保存在 <code>raw/CurrentData/</code> 中的文件不会自动搬迁或合并。</p>
 <p>当运行号或数据根目录改变时，程序会先关闭旧 CSV，再打开新 CSV。日志方式若发现新轮次尚无有效的 <code>Start:</code>，会停止旧记录并等待。目录、设备连接或文件打开失败时，可查看状态栏和日志；程序会在后续轮询重试。</p>
@@ -1343,7 +1345,7 @@ body {padding: 2em;}
 
 
 <table><thead><tr><th>提示或现象</th><th>建议检查</th></tr></thead><tbody><tr><td><code>no data for ~5s</code></td><td>检查电流表供电、串口线或网络连接，以及设备是否被其他程序占用</td></tr><tr><td><code>repeated frame CRC/format errors</code></td><td>检查波特率和接线；设备持续返回了校验或格式不正确的响应</td></tr><tr><td><code>Save Status</code> 显示文件打开或写入失败</td><td>检查保存目录、写入权限和磁盘可用空间</td></tr><tr><td><code>memory helper exited</code></td><td>取消后重新启用 GDDAQ 内存联动</td></tr></tbody></table>
-<p>持续无响应、CRC 校验或帧格式错误通常在约 5 秒后产生 WARNING，恢复后记录 INFO。这类提示会合并重复异常，避免偶发通信问题反复刷屏。</p>
+<p>持续无响应、CRC 校验错误、帧格式错误或持续无效读数通常在约 5 秒后产生 WARNING，恢复后记录 INFO。这类提示会合并重复异常，避免偶发通信问题反复刷屏。</p>
 <p>PEAK、DROP、ZERO 仅通过状态指示灯和相应报警音提示，不写入事件日志。逐行保存和绘图刷新也不会产生事件日志，因此排查时应同时观察读数、指示灯、保存状态和日志。</p>
 <h2>附录：DAQ_Master 状态文件格式</h2>
 <p>DAQ_Master 通过 <code>/tmp/daq_status.txt</code> 向电流监控程序提供状态。通常由 DAQ_Master 自动更新此文件，用户无需手动编辑。</p>
@@ -1356,7 +1358,7 @@ body {padding: 2em;}
 </span><span class="code-line line-number" line="3">180
 </span><span class="code-line line-number" line="4">./12Cag/target1/raw/target1_180.root
 </span></code></pre>
-<p>以上示例对应的电流文件名为 <code>run_00180.csv</code>，保存在该 ROOT 文件所在目录下的 <code>current_data/</code> 文件夹中。相对路径应能从电流监控程序的当前工作目录正确解析。</p>
+<p>以上示例对应的电流文件名为 <code>run_0180.csv</code>，保存在该 ROOT 文件所在目录下的 <code>current_data/</code> 文件夹中。相对路径应能从电流监控程序的当前工作目录正确解析。</p>
   </div>
   </body>
 </html>

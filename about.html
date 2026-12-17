@@ -1,7 +1,7 @@
 <div style="font-family: Arial, sans-serif; line-height: 1.6;">
 <center>
 <h2 style="color: #2E86AB; margin-bottom: 10px;">Real-Time Current Monitoring System</h2>
-<p><b>Version 1.1.1</b></p>
+<p><b>Version 1.1.2</b></p>
 <p>Supported meter: 創鴻高精度智能盤面表 DM4D-An-Rs</p>
 <p><b>Developer:</b> ZhiCheng Zhang</p>
 <p><b>Email:</b> <a href="mailto:zhangzhicheng@cnncmail.cn">zhangzhicheng@cnncmail.cn</a></p>
@@ -24,6 +24,18 @@
 <p style="color: #666;">Entries describe changes made at each release. Later entries may replace earlier settings or behavior.</p>
 
 <div style="margin-left: 15px;">
+
+<h4 style="color: #4A90E2; margin-bottom: 5px;">v1.1.2 (2026-12-17)</h4>
+<ul style="margin-top: 5px; margin-bottom: 15px;">
+    <li><b>Manual recording</b> advances filenames ending in an underscore and three, four, or five digits, keeping the original number of digits.</li>
+    <li><b>DAQ_Master and GDDAQ</b> use the external run number padded to at least four digits. Run 48 now uses <code>run_0048.csv</code>. Existing five-digit files are left in place.</li>
+    <li><b>Charge integration</b> skips gaps caused by missing or invalid measurements. The first valid sample after a gap is saved and sets the starting point for the next interval.</li>
+    <li><b>Serial and TCP connections</b> now reject duplicate endpoints and discard stale input before sending a new request. Serial writes have a timeout.</li>
+    <li><b>DAQ_Master</b> can join a run already marked RUNNING. An invalid run number stops writes to the previous CSV.</li>
+    <li><b>GDDAQ log mode</b> checks the current run’s binary data files for restarts without a new Start entry. Writes during the first 10 seconds after a Stop are treated as part of the previous run.</li>
+    <li><b>Alarms</b> handle threshold rounding more accurately and reset pulse timing after a gap in measurements.</li>
+    <li><b>CSV timestamps</b> retain up to six decimal places. Snapshots check that the source file still matches the active recording and preserve existing snapshots.</li>
+</ul>
 
 <h4 style="color: #4A90E2; margin-bottom: 5px;">v1.1.1 (2026-11-12)</h4>
 <ul style="margin-top: 5px; margin-bottom: 15px;">
