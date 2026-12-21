@@ -448,6 +448,52 @@ def test_utc_subsecond(env):
     assert len({r[0] for r in rows(env.w.filename)}) == 6
 
 
+def test_save_status_wraps_long_path_without_widening_window(env):
+    w = env.w
+    w.show()
+    env.app.processEvents()
+    label = w.save_status_label
+    width, height = w.width(), label.height()
+    path = env.raw / ("W" * 200 + ".csv")
+    w.filename_input.setText(str(path))
+    assert w.open_data_file()
+    env.app.processEvents()
+    assert w.width() == width and label.width() <= 520
+    assert label.height() > height
+    assert len(label.text().splitlines()) == 3 and label.text().endswith("…")
+    assert str(path) in label.toolTip().replace("\n", "")
+    w.close_data_file()
+    env.app.processEvents()
+    assert path.is_file() and w.width() == width
+    assert label.text().startswith("Save Status: Saved to ")
+
+    w._set_save_status("Save Status: Not Saved", "black")
+    env.app.processEvents()
+    assert label.height() == height and not label.toolTip()
+
+
+def test_save_status_reflows_and_keeps_write_warning_visible(env):
+    w = env.w
+    w.show()
+    env.app.processEvents()
+    label = w.save_status_label
+    message = "Save Status: Saving to /实验/" + "W" * 50 + ".csv"
+    w._set_save_status(message, "green")
+    env.app.processEvents()
+    assert label.text().replace("\n", "") == message
+    w.resize(w.minimumWidth(), w.height())
+    env.app.processEvents()
+    width = w.width()
+    assert label.sizeHint().width() <= label.width()
+    w._write_error = "W" * 300 + ".csv: disk full"
+    w.log_bus.log("ERROR", w._write_error)
+    w._set_save_status(message, "green")
+    env.app.processEvents()
+    assert w.width() == width
+    assert label.text().startswith("Write Failed:") and "red" in label.styleSheet()
+    assert "disk full" in label.toolTip().replace("\n", "")
+
+
 def test_snapshot_file_identity(env):
     w = env.w
     env.start()

@@ -762,7 +762,7 @@ rcParams['grid.alpha'] = 0.7
 
 # 应用版本号 (与 about.html 中显示的版本保持一致)
 # Application version (kept in sync with the version shown in about.html)
-VERSION = "v1.1.2"
+VERSION = "v1.1.3"
 
 # 单位到 mA 的转换系数 (模块级常量, 供主窗口与设置对话框共用)
 # (Unit-to-mA conversion factors, shared by the main window and settings dialogs)
@@ -1059,6 +1059,63 @@ class LogWindow(QDialog):   # 类: 非模态日志窗口
         """隐藏而非销毁, 支持复用 (Hide instead of destroy, for reuse)"""
         event.ignore()
         self.hide()
+
+class SaveStatusLabel(QLabel):
+    """Wrap paths even without spaces, without widening the status grid."""
+
+    MAX_LINES = 3
+    STYLE = "font-size: 14px; font-weight: bold;"
+
+    def __init__(self):
+        super().__init__("Save Status: Not Saved")
+        self.setTextFormat(QtCore.Qt.PlainText)
+        self.setMaximumWidth(520)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.setStyleSheet(self.STYLE)
+        self._full_text = self.text()
+
+    def set_status(self, text, color):
+        self.setStyleSheet(self.STYLE + f" color: {color};")
+        self._full_text = text
+        self._wrap_text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self._wrap_text()
+
+    def _wrap_text(self):
+        width = self.contentsRect().width()
+        if width <= 0:
+            return
+        text = self._full_text.replace("\n", "\u2028")
+        layout = QtGui.QTextLayout(text, self.font())
+        option = QtGui.QTextOption()
+        option.setWrapMode(QtGui.QTextOption.WrapAnywhere)
+        layout.setTextOption(option)
+
+        # QTextLine offsets count UTF-16 units, including surrogate pairs.
+        raw = text.encode("utf-16-le")
+        lines = []
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(width)
+            start = 2 * line.textStart()
+            end = start + 2 * line.textLength()
+            lines.append(raw[start:end].decode("utf-16-le").rstrip("\u2028"))
+        layout.endLayout()
+
+        # Wrap the tooltip too so a single long filename fits on screen.
+        self.setToolTip("\n".join(lines) if len(lines) > 1 else "")
+        if len(lines) > self.MAX_LINES:
+            lines = lines[:self.MAX_LINES]
+            lines[-1] = self.fontMetrics().elidedText(
+                lines[-1] + "…", QtCore.Qt.ElideRight, width)
+        self.setText("\n".join(lines))
+
 
 class ClickableLabel(QLabel):   # 类: 可点击的标签 (带闪烁功能)
     clicked = QtCore.pyqtSignal()
@@ -2972,7 +3029,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.integral2_label = QLabel("Channel 2 Integral: --- mC")
         self.timestamp_label = QLabel("Last Update Time (Local): ---")
         self.utc_timestamp_label = QLabel("UTC Timestamp: ---")
-        self.save_status_label = QLabel("Save Status: Not Saved")
+        self.save_status_label = SaveStatusLabel()
         
         # 状态监控标签
         self.status_label1 = ClickableLabel("STOP")
@@ -2986,7 +3043,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # 设置标签样式
         for label in [self.current1_label, self.current2_label, self.runtime_label, 
                       self.integral1_label, self.integral2_label, self.timestamp_label, 
-                      self.utc_timestamp_label, self.save_status_label]:
+                      self.utc_timestamp_label]:
             label.setStyleSheet("font-size: 14px; font-weight: bold;")
             label.setMinimumHeight(30)
         
@@ -3078,6 +3135,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # 底部日志栏 (一行, 显示最近一条日志, 点击打开日志窗口)
         # Bottom log bar: one line, shows latest entry, click to open log window
         self.log_bar = ClickableLabel("Event Log: (no events yet)")
+        self.log_bar.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.log_bar.setFixedHeight(24)
         self.log_bar.setStyleSheet(
             "background: #f0f0f0; border-top: 1px solid #ccc; "
@@ -3314,10 +3372,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
     def _set_save_status(self, text, color):
         """Keep data loss visible across DAQ polls, snapshots and shutdown."""
         if self._write_error is not None:
-            text += "\nWrite Failed: " + self._write_error + " (data may be incomplete)"
+            text = f"Write Failed: data may be incomplete\n{text}\n{self._write_error}"
             color = "red"
-        self.save_status_label.setText(text)
-        self.save_status_label.setStyleSheet(f"color: {color};")
+        self.save_status_label.set_status(text, color)
     
     def create_snapshot(self):
         """创建当前数据的独立快照副本"""
