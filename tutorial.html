@@ -983,7 +983,7 @@ body {padding: 2em;}
   <div class="markdown-body">
     <h1>电流实时监控系统使用教程</h1>
 <p>本教程介绍 <code>cur_raw.py</code> 的操作方法，包括连接电流表、记录数据、设置状态提醒，以及与 DAQ 数据获取程序联动。</p>
-<p>作者：Z.C. Zhang。本文修订于 2026 年 12 月 17 日。</p>
+<p>作者：Z.C. Zhang。本文修订于 2026 年 12 月 22 日。</p>
 <p>首次使用时，请先按“使用教程”完成一次手动采集，确认连接、单位和保存位置正确，再根据需要配置额外功能。</p>
 <h2>使用教程</h2>
 <h3>1. 连接电流表</h3>
@@ -1173,6 +1173,12 @@ body {padding: 2em;}
 <p><strong>监测脉冲信号</strong></p>
 <p>对于周期性脉冲，正常的低电平阶段也可能接近零。此时可勾选 <strong>Pulse Mode</strong>，跳过 PEAK、DROP 检测，只在电流绝对值持续低于 <strong>Zero Threshold</strong>、且时间超过 <strong>Zero Timeout</strong> 时触发 ZERO。</p>
 <p><strong>Zero Timeout</strong> 默认是 <strong>3.0 秒</strong>，仅在脉冲模式下生效。设置时，应使其长于正常脉冲的低电平持续时间，避免把正常间隔误判为信号丢失。切换到脉冲模式或从缺测中恢复时，程序会重新计时。</p>
+<h3>查看最近几秒的脉冲峰值</h3>
+<p>在 <strong>Run → Pulse Peak</strong> 中勾选 <strong>Show Peak Current</strong>，或按 <code>Ctrl+Shift+M</code>。默认关闭，开启后每个正在采集的通道会在实时电流下方显示最近 <strong>1 秒</strong>的最大读数。单通道模式只显示 Channel 1。把鼠标停在峰值上，可以查看它出现在本轮采集的第几秒。</p>
+<p>例如，电流从 0.1500 mA 回落到零后，只要这个峰值仍在时间窗内且没有更高的读数，第二行就会显示 <code>Peak (last 1 s): 0.1500 mA</code>。时间窗连续向前移动。旧峰值移出后，程序显示窗内剩余读数的最大值。没有有效读数时显示 <code>---</code>。</p>
+<p>可以直接选择 <strong>0.5、1、2、5 秒</strong>，或用 <strong>Custom Window...</strong> 设置 <strong>0.1 到 60 秒</strong>。选择时长会自动开启显示。采集中随时可以调整，程序会立即回看本轮窗口内已有的有效采样。停止后保留停止时的读数，下一轮重新计算。</p>
+<p>想逐个看清脉冲时，可把时间窗设得略短于脉冲间隔。窗口覆盖多个脉冲时，只显示其中最高的采样值。峰值按带符号的电流值比较。延长窗口能让峰值多显示一会儿，无法补回两次采样之间漏掉的脉冲。</p>
+<p>此功能独立于 <strong>Pulse Mode</strong>、<strong>Pulse Reminder</strong> 和 <strong>PEAK</strong> 报警，不改变采样间隔、电荷积分或 CSV 内容。</p>
 <h3>开启打脉冲提醒</h3>
 <p>通过 <strong>Run → Pulse Reminder</strong> 或 <code>Ctrl+Shift+P</code> 开启、关闭打脉冲提醒，默认关闭。这项功能用于提醒操作人员施加脉冲，与状态监控中的 <strong>Pulse Mode</strong> 分别设置。</p>
 <p>若在启动监控前开启提醒，程序会在开始监控约 10 秒后弹出提示。可以选择 <strong>No More in This Run</strong>，取消本轮后续提醒；也可以选择 <strong>Remind in 5 Minutes</strong>，在 5 分钟后再次提醒。提醒窗口打开时，采集仍会继续。</p>

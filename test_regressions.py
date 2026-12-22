@@ -320,8 +320,125 @@ def test_running_display_cleared(env):
     assert w.line1.get_ydata()[-1] != 123
 
 
+def test_pulse_peak_follows_elapsed_time_and_channel_units(env):
+    w = env.w
+    w.monitor1.pulse_mode = True
+    w.monitor2.enabled = False
+    w.unit_ch2 = "μA"
+    env.start()
+    assert w.peak1_label.isHidden() and w.peak2_label.isHidden()
+    env.a.value, env.b.value = 0.15, -8
+    env.sample(0.125)
+    env.a.value, env.b.value = 0, -2
+    env.sample(0.375)
+
+    # Turning on the display after a pulse should still catch it.
+    w.peak_action.trigger()
+    assert "0.0000 mA" in w.current1_label.text()
+    assert w.peak1_label.text() == "Peak (last 1 s): 0.1500 mA"
+    assert w.peak2_label.text().endswith("-2.0000 μA")
+    env.wall += 3600
+    env.a.value, env.b.value = 0.1, -6
+    env.sample(0.5)
+    assert w.peak1_label.text().endswith("0.1500 mA")
+    env.a.value = 0
+    env.sample(0.125)
+    assert w.peak1_label.text().endswith("0.1000 mA")
+    assert w.peak2_label.text().endswith("-2.0000 μA")
+    assert w.status_label1.text() == "RUN" and w.status_label2.text() == "OFF"
+    assert not w.pulse_reminder_enabled
+    assert [r[2] for r in rows(w.filename)] == pytest.approx([0.15, 0, 0.1, 0])
+
+
+def test_peak_window_changes_live_and_cancel_keeps_selection(env, monkeypatch):
+    w = env.w
+    env.start()
+    env.a.value = 6
+    env.sample(0.25)
+    env.a.value = 1
+    env.sample(1.25)
+    presets = {action.data(): action for action in w.peak_windows.actions()}
+    assert presets[1].isChecked()
+    presets[2].trigger()
+    assert w.peak_action.isChecked() and "6.0000 mA" in w.peak1_label.text()
+    assert "0.250 s" in w.peak1_label.toolTip()
+    monkeypatch.setattr(cm.QInputDialog, "getDouble", lambda *args: (0.75, False))
+    w.custom_peak_action.trigger()
+    assert presets[2].isChecked() and w.peak_window_seconds == 2
+
+    monkeypatch.setattr(cm.QInputDialog, "getDouble", lambda *args: (0.75, True))
+    w.custom_peak_action.trigger()
+    assert w.peak1_label.text() == "Peak (last 0.75 s): 1.0000 mA"
+    assert not any(action.isChecked() for action in presets.values())
+    w.peak_action.trigger()
+    assert w.peak1_label.isHidden() and not w._peak_timer.isActive()
+    w.peak_action.trigger()
+    assert w.peak_window_seconds == 0.75 and w.run_stat
+    assert len(rows(w.filename)) == 2
+
+
+def test_peak_expires_without_valid_pairs(env):
+    w = env.w
+    w.peak_action.trigger()
+    env.start()
+    env.a.value = 3
+    env.sample(0.25)
+    env.a.value, env.b.value = 9, 5000  # reject both channels
+    env.sample(0.5)
+    assert w.peak1_label.text().endswith("3.0000 mA")
+    assert w.peak2_label.text().endswith("1.0000 mA")
+    assert w._peak_timer.isActive()
+    env.advance(0.5)
+    w._peak_timer.timeout.emit()
+    assert "---" in w.peak1_label.text() and "---" in w.peak2_label.text()
+    assert not w._peak_timer.isActive()
+    env.a.value, env.b.value = 2, 1
+    env.sample(0.125)
+    assert w.peak1_label.text().endswith("2.0000 mA")
+    env.a.value = None
+    env.sample(1.5)
+    assert "---" in w.peak1_label.text() and "---" in w.peak2_label.text()
+
+
+def test_peak_single_channel_uses_existing_row(env):
+    w = env.w
+    w.single_mode_action.trigger()
+    w.resize(890, 590)
+    w.show()
+    env.start()
+    env.sample(0.1)
+    env.app.processEvents()
+    before = w.size(), w.canvas.geometry(), w.integral1_label.geometry()
+    w.peak_action.trigger()
+    env.app.processEvents()
+    assert w.peak1_label.isVisible() and w.peak2_label.isHidden()
+    assert w.current1_label.geometry().bottom() < w.peak1_label.y()
+    assert w.peak1_label.geometry().bottom() <= w.status_label1.geometry().bottom()
+    assert before == (w.size(), w.canvas.geometry(), w.integral1_label.geometry())
+    w.stop_button.click()
+    env.advance(10)
+    assert not w._peak_timer.isActive() and "1.0000" in w.peak1_label.text()
+    env.start()
+    assert "---" in w.peak1_label.text()
+
+
+def test_peak_does_not_cross_daq_runs(env):
+    w = env.w
+    w.peak_action.trigger()
+    env.link(master=True)
+    env.daq(1)
+    env.a.value = 30
+    env.sample(0.1)
+    env.daq(2)
+    assert "---" in w.peak1_label.text()
+    env.a.value = 1
+    env.sample(0.1)
+    assert w.peak1_label.text().endswith("1.0000 mA")
+
+
 def test_unit_change_clears_stale_curve(env):
     w = env.w
+    w.peak_action.trigger()
     env.start()
     env.sample()
     w.stop_button.click()
@@ -334,6 +451,7 @@ def test_unit_change_clears_stale_curve(env):
     cm.QTimer.singleShot(0, edit)
     w.set_channel_units()
     assert w.unit_ch1 == "μA" and w.line1.get_ydata()[-1] != 1
+    assert w.peak1_label.text().endswith("--- μA")
 
 
 @pytest.mark.parametrize("disable", [True, False])

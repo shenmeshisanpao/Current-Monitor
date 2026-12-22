@@ -743,6 +743,7 @@ from PyQt5.QtCore import (QTimer, QUrl)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib import rcParams
+from bisect import bisect_right
 from collections import deque
 
 # 文件锁
@@ -762,7 +763,7 @@ rcParams['grid.alpha'] = 0.7
 
 # 应用版本号 (与 about.html 中显示的版本保持一致)
 # Application version (kept in sync with the version shown in about.html)
-VERSION = "v1.1.3"
+VERSION = "v1.1.4"
 
 # 单位到 mA 的转换系数 (模块级常量, 供主窗口与设置对话框共用)
 # (Unit-to-mA conversion factors, shared by the main window and settings dialogs)
@@ -1192,6 +1193,31 @@ class ClickableLabel(QLabel):   # 类: 可点击的标签 (带闪烁功能)
         else:
             # 灭状态：显示灰色背景 (模拟灯灭)
             self.setStyleSheet(self.base_style + self.default_css)
+
+class PeakHistory:
+    """Keep possible maxima for any selectable window in the current run."""
+
+    MAX_SECONDS = 60
+
+    def __init__(self):
+        self._candidates = deque()
+
+    def add(self, timestamp, value):
+        # A newer equal or higher reading outlives the smaller ones in every window.
+        points = self._candidates
+        while points and points[0][0] <= timestamp - self.MAX_SECONDS:
+            points.popleft()
+        while points and points[-1][1] <= value:
+            points.pop()
+        points.append((timestamp, value))
+
+    def peak(self, now, seconds):
+        # Times increase and values decrease. The first point in (now - seconds, now]
+        # is the peak. Keep older candidates so a wider window works immediately.
+        points = self._candidates
+        index = bisect_right(points, (now - seconds, math.inf))
+        return points[index] if index < len(points) else None
+
 
 class StatusMonitor:    # 类: 监控逻辑核心
     def __init__(self):
@@ -1756,6 +1782,12 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.limit_ch1_ma = 1000.0 
         self.limit_ch2_ma = 1000.0
 
+        self.peak_window_seconds = 1.0
+        self._peak_timer = QTimer(self)
+        self._peak_timer.setSingleShot(True)
+        self._peak_timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self._peak_timer.timeout.connect(self._refresh_peaks)
+
         # 脉冲提醒相关变量
         self.pulse_reminder_enabled = False  # 脉冲提醒开关，默认关闭
         self.pulse_reminder_timer = QTimer()  # 脉冲提醒定时器
@@ -1838,6 +1870,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # 然后创建UI和菜单栏
         self.init_ui()
         self.create_menu_bar()
+        self._reset_peaks()
         # 订阅日志更新信号 (Subscribe to log update signal)
         self.log_bus.log_updated.connect(self.on_log_updated)
 
@@ -1926,7 +1959,22 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.single_mode_action.setToolTip("Enable to monitor only Channel 1. Cannot be changed while running.")
         run_menu.addAction(self.single_mode_action)
 
-        # run_menu.addSeparator()
+        peak_menu = run_menu.addMenu("Pulse Peak")
+        self.peak_action = peak_menu.addAction("Show Peak Current")
+        self.peak_action.setCheckable(True)
+        self.peak_action.setShortcut("Ctrl+Shift+M")
+        self.peak_action.toggled.connect(self._refresh_peaks)
+        peak_menu.addSeparator()
+        self.peak_windows = QtWidgets.QActionGroup(peak_menu)
+        for seconds in (0.5, 1, 2, 5):
+            action = peak_menu.addAction(f"Last {seconds} s")
+            action.setCheckable(True)
+            action.setData(seconds)
+            self.peak_windows.addAction(action)
+            action.setChecked(seconds == self.peak_window_seconds)
+        self.peak_windows.triggered.connect(lambda action: self._set_peak_window(action.data()))
+        self.custom_peak_action = peak_menu.addAction("Custom Window...")
+        self.custom_peak_action.triggered.connect(self._custom_peak_window)
 
         # 脉冲提醒开关菜单项
         self.pulse_reminder_action = QtWidgets.QAction('Pulse Reminder', self)
@@ -2027,6 +2075,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.port2_input.setEnabled(is_dual)
         self.test_serial2_button.setEnabled(is_dual)
         
+        self._reset_peaks()
+
         # 更新标签提示
         if self.single_channel_mode:
             self.current2_label.setText("Channel 2 Current: --- (Disabled)")
@@ -3041,8 +3091,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.status_label2.clicked.connect(lambda: self._clear_channel_warning(self.monitor2))
 
         # 设置标签样式
-        for label in [self.current1_label, self.current2_label, self.runtime_label, 
-                      self.integral1_label, self.integral2_label, self.timestamp_label, 
+        for label in [self.runtime_label, self.integral1_label, self.integral2_label, self.timestamp_label,
                       self.utc_timestamp_label]:
             label.setStyleSheet("font-size: 14px; font-weight: bold;")
             label.setMinimumHeight(30)
@@ -3055,13 +3104,21 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         
         # 添加到布局
         status_layout.addWidget(QLabel("Dual-Channel Monitoring Status:"), 0, 0, 1, 3)
-        # 第一行：Ch1 Current | Ch1 Status
-        status_layout.addWidget(self.current1_label, 1, 0)
-        status_layout.addWidget(self.current2_label, 1, 1)
-        # 将状态栏放在第2列 (最右侧)
+        # Both readings fit beside the existing 50 px status indicator.
+        self.peak1_label, self.peak2_label = QLabel(), QLabel()
+        channels = ((self.current1_label, self.peak1_label),
+                    (self.current2_label, self.peak2_label))
+        for column, (current, peak) in enumerate(channels):
+            peak.setStyleSheet(current.styleSheet())
+            readings = QVBoxLayout()
+            readings.setSpacing(0)
+            readings.setAlignment(QtCore.Qt.AlignVCenter)
+            readings.addWidget(current)
+            readings.addWidget(peak)
+            status_layout.addLayout(readings, 1, column)
         status_layout.addWidget(self.status_label1, 1, 2) 
         
-        # 第二行：Ch2 Current | Ch2 Status
+        # 第二行：累计电荷与通道 2 状态
         status_layout.addWidget(self.integral1_label, 2, 0)
         status_layout.addWidget(self.integral2_label, 2, 1)
         status_layout.addWidget(self.status_label2, 2, 2)
@@ -3961,6 +4018,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.run_source = None  # 运行结束, 清除触发来源
         self.gddaq_recording_run = None
         self.timer.stop()  # 先停定时器，防止继续调用 send/recv
+        self._peak_stopped_at = time.monotonic()
+        self._refresh_peaks()
 
         self._reset_communication()
 
@@ -4061,7 +4120,65 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             QMessageBox.critical(self, "Error", f"Cannot Open Folder: {str(e)}")
             self.log_bus.log("WARNING", f"Cannot open folder: {e}")
 
+    def _custom_peak_window(self):
+        seconds, ok = QInputDialog.getDouble(
+            self, "Pulse Peak Window",
+            f"Update interval: {self.update_interval} ms. Shorter pulses may be missed.\n"
+            f"Show peak over the last 0.1–{PeakHistory.MAX_SECONDS} seconds:",
+            self.peak_window_seconds, 0.1, PeakHistory.MAX_SECONDS, 2, QtCore.Qt.WindowFlags(), 0.1)
+        if ok:
+            self._set_peak_window(seconds)
+
+    def _set_peak_window(self, seconds):
+        self.peak_window_seconds = seconds
+        for preset in self.peak_windows.actions():
+            preset.setChecked(preset.data() == seconds)
+        custom = self.peak_windows.checkedAction() is None
+        self.custom_peak_action.setText(f"Custom Window ({seconds:g} s)..." if custom else "Custom Window...")
+        # Selecting a duration also enables the readout in one step.
+        if self.peak_action.isChecked():
+            self._refresh_peaks()
+        else:
+            self.peak_action.setChecked(True)
+
+    def _reset_peaks(self):
+        self._peak_histories = (PeakHistory(), PeakHistory())
+        self._peak_stopped_at = None
+        self._refresh_peaks()
+
+    def _refresh_peaks(self):
+        """Expire peaks even if samples are missing or the next read is far away."""
+        self._peak_timer.stop()
+        enabled = self.peak_action.isChecked()
+        self.peak1_label.setVisible(enabled)
+        self.peak2_label.setVisible(enabled and not self.single_channel_mode)
+        if not enabled:
+            return
+
+        now = self._peak_stopped_at if self._peak_stopped_at is not None else time.monotonic()
+        window = self.peak_window_seconds
+        deadline = math.inf
+        for history, label, unit in zip(self._peak_histories,
+                                        (self.peak1_label, self.peak2_label),
+                                        (self.unit_ch1, self.unit_ch2)):
+            if label.isHidden():
+                continue
+            peak = history.peak(now, window)
+            if peak is None:
+                value = "---"
+                label.setToolTip("No valid samples in this window.")
+            else:
+                timestamp, current = peak
+                value = f"{current:.4f}"
+                deadline = min(deadline, timestamp + window)
+                label.setToolTip(f"Peak sampled at {timestamp - self.start_monotonic:.3f} s of this run.")
+            label.setText(f"Peak (last {window:g} s): {value} {unit}")
+
+        if self.run_stat and deadline < math.inf:
+            self._peak_timer.start(max(1, math.ceil((deadline - now) * 1000)))
+
     def _clear_measurement_display(self):
+        self._reset_peaks()
         self.current1_label.setText(f"Channel 1 Current: --- {self.unit_ch1}")
         unit2 = "(Disabled)" if self.single_channel_mode else self.unit_ch2
         self.current2_label.setText(f"Channel 2 Current: --- {unit2}")
@@ -4831,6 +4948,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 self.last_current1 = self.last_current2 = None
                 self.monitor1.missing_sample()
                 self.monitor2.missing_sample()
+                if self.peak_action.isChecked():
+                    self._refresh_peaks()
                 return
 
             current1, current2 = values[1], values[2]
@@ -4885,6 +5004,13 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 self.current2_label.setText("Channel 2 Current: --- (Disabled)")
             else:
                 self.current2_label.setText(f"Channel 2 Current: {current2:.4f} {self.unit_ch2}")
+
+            # Use the same valid samples and units as the live readings.
+            self._peak_histories[0].add(sample_monotonic, current1)
+            if not self.single_channel_mode:
+                self._peak_histories[1].add(sample_monotonic, current2)
+            if self.peak_action.isChecked():
+                self._refresh_peaks()
 
             self.runtime_label.setText(f"Run Time: {h:02d} Hours {m:02d} Minutes {s:05.2f} Seconds")
             self.integral1_label.setText(f"Channel 1 Integral: {integral1_float:.4e} mC")
