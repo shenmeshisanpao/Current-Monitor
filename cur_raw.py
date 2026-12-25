@@ -746,11 +746,15 @@ from matplotlib import rcParams
 from bisect import bisect_right
 from collections import deque
 
-# 文件锁
+# 文件锁及平台相关的串口异常
 if os.name == 'nt':  # Windows
     import msvcrt
+    METER_IO_ERRORS = (OSError,)
 else:  # Linux/Unix
     import fcntl
+    import termios
+    # On unplug, reset_input_buffer() can raise termios.error before write().
+    METER_IO_ERRORS = (OSError, termios.error)
 
 # 设置高精度计算
 getcontext().prec = 15  # 设置Decimal精度为15位小数
@@ -763,7 +767,8 @@ rcParams['grid.alpha'] = 0.7
 
 # 应用版本号 (与 about.html 中显示的版本保持一致)
 # Application version (kept in sync with the version shown in about.html)
-VERSION = "v1.1.4"
+VERSION = "v1.1.5"
+METER_RESPONSE_TIMEOUT = 1.0  # Seconds since the last complete, validated frame.
 
 # 单位到 mA 的转换系数 (模块级常量, 供主窗口与设置对话框共用)
 # (Unit-to-mA conversion factors, shared by the main window and settings dialogs)
@@ -1164,11 +1169,13 @@ class ClickableLabel(QLabel):   # 类: 可点击的标签 (带闪烁功能)
             "PEAK": "background-color: #F44336; color: #FFFFFF;", # 红色
             "DROP": "background-color: #FF9800; color: #FFFFFF;", # 橙色
             "ZERO": "background-color: #D32F2F; color: #FFFFFF; border: 2px solid red;", # 深红
+            "LOST": "background-color: #A00030; color: #FFFFFF; border: 2px solid red;",
+            "WAIT": "background-color: #FFE082; color: #333333;",
             "INIT": "background-color: #B0BEC5; color: #FFFFFF;"  # 浅灰
         }
         
         # 定义哪些状态需要闪烁
-        blinking_states = ["PEAK", "DROP", "ZERO"]
+        blinking_states = ["PEAK", "DROP", "ZERO", "LOST"]
         
         target_css = style_map.get(status, style_map["STOP"])
         
@@ -1266,6 +1273,8 @@ class StatusMonitor:    # 类: 监控逻辑核心
     def missing_sample(self):
         # An unobserved interval is not evidence of continuous low current.
         self.last_nonzero_time = None
+        if self.warning_state == "ZERO":
+            self.clear_warning()
 
     def stop(self):
         self.is_running = False
@@ -1399,9 +1408,9 @@ class MonitorSettingsDialog(QDialog):       #类: 设置对话框
         layout = QVBoxLayout()
         
         # 报警音开关 (全局)
-        self.alarm_cb = QtWidgets.QCheckBox("Alarm Sound (beep on ZERO)")
+        self.alarm_cb = QtWidgets.QCheckBox("Alarm Sound (ZERO and meter disconnect)")
         self.alarm_cb.setChecked(self.alarm_enabled)
-        self.alarm_cb.setToolTip("Play a system beep every 3 seconds when any channel is in ZERO state.")
+        self.alarm_cb.setToolTip("ZERO beeps every 3 seconds. A lost meter takes priority and sounds a rapid alert.")
         layout.addWidget(self.alarm_cb)
 
         # 创建两个标签页分别设置两个通道
@@ -1700,6 +1709,88 @@ class GDDAQSettingsDialog(QDialog):      # 类: GDDAQ 设置对话框
             self.version_combo.currentData()
         )
 
+
+class DisconnectTone:
+    """Play three alternating pitches without external audio files or blocking sleeps."""
+
+    RATE = 44100
+
+    def __init__(self):
+        self.output = None
+        self.buffer = None
+        self.player = None
+
+    @classmethod
+    def samples(cls):
+        # 120 ms tones, 50 ms gaps. Fade the edges to avoid clicks.
+        t = np.arange(cls.RATE * 120 // 1000) / cls.RATE
+        envelope = np.minimum(1.0, np.minimum(t, t[-1] - t) / 0.005)
+        high = np.sin(2 * np.pi * 1600 * t) * envelope
+        low = np.sin(2 * np.pi * 950 * t) * envelope
+        gap = np.zeros(cls.RATE * 50 // 1000)
+        pcm = np.concatenate((high, gap, low, gap, high))
+        return (pcm * 18000).astype("<i2").tobytes()
+
+    def _prepare(self):
+        # Some Linux Qt builds ship without the audio plugin.
+        aplay = shutil.which("aplay") if sys.platform.startswith("linux") else None
+        if aplay:
+            self.player = QtCore.QProcess()
+            self.player.setProgram(aplay)
+            self.player.setArguments(["-q", "-t", "raw", "-f", "S16_LE", "-c", "1",
+                                      "-r", str(self.RATE)])
+            return True
+
+        from PyQt5.QtMultimedia import QAudioDeviceInfo, QAudioFormat, QAudioOutput
+        device = QAudioDeviceInfo.defaultOutputDevice()
+        fmt = QAudioFormat()
+        fmt.setCodec("audio/pcm")
+        fmt.setSampleRate(self.RATE)
+        fmt.setChannelCount(1)
+        fmt.setSampleSize(16)
+        fmt.setSampleType(QAudioFormat.SignedInt)
+        fmt.setByteOrder(QAudioFormat.LittleEndian)
+        if device.isNull() or not device.isFormatSupported(fmt):
+            return False
+        self.output = QAudioOutput(device, fmt)
+        return True
+
+    def play(self):
+        try:
+            if self.buffer is None:
+                if not self._prepare():
+                    return False
+                self.buffer = QtCore.QBuffer()
+                self.buffer.setData(self.samples())
+                self.buffer.open(QtCore.QIODevice.ReadOnly)
+            if self.player is not None:
+                if (self.player.state() != QtCore.QProcess.NotRunning or
+                        self.player.exitCode() or self.player.error() == QtCore.QProcess.FailedToStart):
+                    self.stop()
+                    return False
+                self.player.start()
+                self.player.write(self.buffer.data())
+                self.player.closeWriteChannel()
+                return True
+            self.output.reset()
+            self.buffer.seek(0)
+            self.output.start(self.buffer)
+            return self.output.error() == 0
+        except (ImportError, OSError, RuntimeError):
+            return False
+
+    def stop(self):
+        if self.player is not None:
+            if self.player.state() != QtCore.QProcess.NotRunning:
+                self.player.kill()
+                self.player.waitForFinished(100)
+            self.player = None
+        if self.output is not None:
+            self.output.reset()
+            self.output = None
+        self.buffer = None
+
+
 class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
     def __init__(self):
         super().__init__()
@@ -1795,11 +1886,12 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.pulse_reminder_timer.setSingleShot(True)  # 单次触发
         self.reminder_suppressed = False  # 本轮是否已抑制提醒
 
-        # ZERO 报警音相关变量
-        self.alarm_enabled = True        # 报警音开关，默认开启
-        self.alarm_active = False        # 报警音是否正在响（避免重复启停定时器）
-        self.alarm_timer = QTimer()      # 报警周期定时器 (每3秒响一次)
-        self.alarm_timer.setInterval(3000)  # 3000 ms
+        # A single timer owns both sounds. Only one alarm can be active.
+        self.alarm_enabled = True
+        self._alarm_kind = None
+        self._use_beep = False
+        self.disconnect_tone = DisconnectTone()
+        self.alarm_timer = QTimer(self)
         self.alarm_timer.timeout.connect(self.on_alarm_tick)
 
         # 脉冲提醒对话框引用 (非模态对话框需持有引用防止被GC回收)
@@ -3615,6 +3707,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
 
     def _reset_communication(self):
         self._last_valid = {}
+        self._last_response = {}
+        self._disconnected_channels = set()
         self._crc_since = {1: None, 2: None}
         self._resync_until = {1: None, 2: None}
         self.recv_warned_1 = self.recv_warned_2 = False
@@ -3632,19 +3726,38 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             port.timeout = serial_timeout
             port.write_timeout = 0.1
 
-    def _comm_status(self, channel, problem):
-        """Keep communication failures distinct from valid but unusable readings."""
+    def _mark_disconnected(self, channel, reason):
+        if channel not in self._disconnected_channels:
+            self._disconnected_channels.add(channel)
+            self.log_bus.log("WARNING", f"Channel {channel}: meter disconnected ({reason})")
+
+    def _handle_io_error(self, channel, error):
+        # A closed socket or unplugged serial port needs no timeout grace period.
+        if isinstance(error, METER_IO_ERRORS) and not isinstance(
+                error, (socket.timeout, TimeoutError, serial.SerialTimeoutException)):
+            self._mark_disconnected(channel, error)
+
+    def _comm_status(self, channel, responding, valid):
+        """A complete over-limit frame proves communication, but is not a usable sample."""
+        now = time.monotonic()
         warned = self.recv_warned_1 if channel == 1 else self.recv_warned_2
-        if problem is None:
+        if responding:
+            self._last_response[channel] = now
+        elif now - self._last_response[channel] >= METER_RESPONSE_TIMEOUT:
+            self._mark_disconnected(channel, f"no valid response for ~{METER_RESPONSE_TIMEOUT:g}s")
+
+        if valid:
             if warned:
                 self.log_bus.log("INFO", f"Channel {channel}: data resumed")
-            self._last_valid[channel] = time.monotonic()
+            self._disconnected_channels.discard(channel)
+            self._last_valid[channel] = now
             warned = False
-        else:
-            now = time.monotonic()
-            if not warned and now - self._last_valid[channel] >= 5.0:
-                self.log_bus.log("WARNING", f"Channel {channel}: {problem}")
-                warned = True
+        elif channel in self._disconnected_channels:
+            warned = True
+        elif responding and not warned and now - self._last_valid[channel] >= 5.0:
+            self.log_bus.log("WARNING",
+                f"Channel {channel}: invalid or over-limit readings for ~5s (check units and limits)")
+            warned = True
         if channel == 1:
             self.recv_warned_1 = warned
         else:
@@ -3666,7 +3779,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self.send_err_logged[channel] = False
             return True
         except Exception as e:
-            if not self.send_err_logged[channel]:
+            self._handle_io_error(channel, e)
+            if channel not in self._disconnected_channels and not self.send_err_logged[channel]:
                 self.log_bus.log("WARNING", f"Channel {channel} send request failed: {e}")
                 self.send_err_logged[channel] = True
             return False
@@ -3758,6 +3872,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         except Exception as e:
             # 去抖: 断线期间每通道只打印一次, 拿到有效帧后自动重置
             # (Debounced: log once per channel until a valid frame arrives)
+            self._handle_io_error(channel, e)
             if not self.recv_err_logged[channel]:
                 print(f"Channel {channel} Parsing Error: {e}")
                 self.recv_err_logged[channel] = True
@@ -3921,6 +4036,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.start_monotonic = time.monotonic()
         self.last_sample_monotonic = self.start_monotonic
         self._last_valid = {1: self.start_monotonic, 2: self.start_monotonic}
+        self._last_response = self._last_valid.copy()
         self.column_int1 = Decimal('0.0')  # 重置通道1电荷量
         self.column_int2 = Decimal('0.0')  # 重置通道2电荷量
         self.last_current1 = None  # 重置通道1上次电流值
@@ -4012,8 +4128,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.status_label1.set_status("STOP")
         self.status_label2.set_status("STOP")
 
-        # 手动停止联动采集时，文件名仍由启动本轮的 DAQ 决定。
-        manual_run = self.run_source == "manual"
+        # 断连时保留当前编号，便于恢复后追加。联动采集仍由 DAQ 决定轮号。
+        advance_filename = self.run_source == "manual" and not self._disconnected_channels
+        self._set_alarm(None)
         self.run_stat = False
         self.run_source = None  # 运行结束, 清除触发来源
         self.gddaq_recording_run = None
@@ -4070,12 +4187,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
 
         self._dismiss_pulse_reminder()
 
-        # 停止 ZERO 报警音
-        if self.alarm_active:
-            self.alarm_timer.stop()
-            self.alarm_active = False
-        
-        if manual_run:
+        if advance_filename:
             self.filename = self.generate_next_filename(self.filename)
             self.filename_input.setText(self.filename)
 
@@ -4341,10 +4453,6 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         if dialog.exec_():
             # 读取报警音开关
             self.alarm_enabled = dialog.alarm_cb.isChecked()
-            # 如果关闭了报警音，立即停止正在响的报警
-            if not self.alarm_enabled and self.alarm_active:
-                self.alarm_timer.stop()
-                self.alarm_active = False
             # 设置应用后，立即更新 Monitor 的采样率参数 (以防窗口时间改变)
             self.monitor1.update_params(self.update_interval)
             self.monitor2.update_params(self.update_interval)
@@ -4432,36 +4540,58 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             monitor.clear_warning()
             self._refresh_indicators()
 
-    def _refresh_indicators(self):
-        state1 = self.monitor1.warning_state if self.monitor1.enabled else "OFF"
-        state2 = self.monitor2.warning_state if self.monitor2.enabled and not self.single_channel_mode else "OFF"
+    def _refresh_indicators(self, state1=None, state2=None):
+        # Settings changes and indicator clicks must not override a missing pair.
+        def status(channel, monitor, state):
+            if channel in self._disconnected_channels:
+                return "LOST"
+            if not monitor.enabled or (channel == 2 and self.single_channel_mode):
+                return "OFF"
+            if self.last_sample_monotonic is None:
+                return "WAIT"
+            return state or monitor.warning_state
+
+        state1 = status(1, self.monitor1, state1)
+        state2 = status(2, self.monitor2, state2)
         self.status_label1.set_status(state1)
         self.status_label2.set_status(state2)
-        self.update_alarm_state(state1, state2)
+        if not self.alarm_enabled:
+            self._set_alarm(None)
+        elif "LOST" in (state1, state2):
+            self._set_alarm("LOST")
+        elif "ZERO" in (state1, state2):
+            self._set_alarm("ZERO")
+        else:
+            self._set_alarm(None)
+
+    @property
+    def alarm_active(self):
+        return self._alarm_kind is not None
+
+    def _set_alarm(self, kind):
+        if kind == self._alarm_kind:
+            return
+        self.alarm_timer.stop()
+        if self._alarm_kind == "LOST":
+            self.disconnect_tone.stop()
+        self._alarm_kind = kind
+        if kind is not None:
+            self._use_beep = False
+            self.alarm_timer.setInterval(1000 if kind == "LOST" else 3000)
+            self.on_alarm_tick()
+            self.alarm_timer.start()
 
     def on_alarm_tick(self):
-        """ZERO 报警音定时器回调：每3秒响一次"""
-        QApplication.beep()
-
-    def update_alarm_state(self, state1, state2):
-        """根据通道状态更新报警音：任一通道为 ZERO 时响"""
-        if not self.alarm_enabled:
-            if self.alarm_active:
-                self.alarm_timer.stop()
-                self.alarm_active = False
-            return
-
-        any_zero = (state1 == "ZERO") or (state2 == "ZERO")
-
-        if any_zero and not self.alarm_active:
-            # 开始报警
-            self.alarm_active = True
-            QApplication.beep()  # 立即响一声
-            self.alarm_timer.start()
-        elif not any_zero and self.alarm_active:
-            # 停止报警
-            self.alarm_timer.stop()
-            self.alarm_active = False
+        if self._alarm_kind == "LOST":
+            if not self._use_beep:
+                if self.disconnect_tone.play():
+                    return
+                # Keep a distinct cadence even without an audio backend.
+                self._use_beep = True
+                self.alarm_timer.setInterval(350)
+            QApplication.beep()
+        elif self._alarm_kind == "ZERO":
+            QApplication.beep()
 
     def toggle_pulse_reminder(self):
         """切换脉冲提醒开关"""
@@ -4927,20 +5057,15 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 raw = self.recv_data(channel) if channel in sent else None
                 unit = self.unit_ch1 if channel == 1 else self.unit_ch2
                 limit = self.limit_ch1_ma if channel == 1 else self.limit_ch2_ma
-                problem = None
+                currents[channel] = None
                 if raw is None:
                     if self._resync_until[channel] is None:
                         self._resync_until[channel] = time.monotonic() + 0.1
-                    problem = "no data for ~5s (connection issue?)"
                 else:
                     value = raw * self.unit_factors[unit]
-                    if not math.isfinite(value) or (limit > 0 and above_threshold(abs(value), limit)):
-                        problem = "invalid or over-limit readings for ~5s (check units and limits)"
-                    else:
+                    if math.isfinite(value) and not (limit > 0 and above_threshold(abs(value), limit)):
                         values[channel], currents[channel] = raw, value
-                if problem:
-                    currents[channel] = None
-                self._comm_status(channel, problem)
+                self._comm_status(channel, responding=raw is not None, valid=currents[channel] is not None)
 
             if None in currents.values():
                 # No valid pair means no evidence for either current in this interval.
@@ -4948,6 +5073,11 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 self.last_current1 = self.last_current2 = None
                 self.monitor1.missing_sample()
                 self.monitor2.missing_sample()
+                self._refresh_indicators()
+                for channel in channels:
+                    label = self.current1_label if channel == 1 else self.current2_label
+                    reason = "Disconnected" if channel in self._disconnected_channels else "Waiting"
+                    label.setText(f"Channel {channel} Current: --- ({reason})")
                 if self.peak_action.isChecked():
                     self._refresh_peaks()
                 return
@@ -5088,18 +5218,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             # (process receives mA; thresholds stored in mA, independent
             #  of the per-channel display unit)
             state1 = self.monitor1.process(current1_ma)
-            self.status_label1.set_status(state1)
-
-            # 处理通道 2
-            if not self.single_channel_mode:
-                state2 = self.monitor2.process(current2_ma)
-                self.status_label2.set_status(state2)
-            else:
-                state2 = "STOP"
-                self.status_label2.set_status("STOP", "OFF")
-
-            # 更新 ZERO 报警音
-            self.update_alarm_state(state1, state2)
+            state2 = None if self.single_channel_mode else self.monitor2.process(current2_ma)
+            self._refresh_indicators(state1, state2)
 
             # 9. 写入文件 (传入转换后的 mA 值，write_data_row 内部需使用 .8e 格式)
             self.write_data_row(now, runtime, current1_ma, current2_ma, integral1_float, integral2_float)

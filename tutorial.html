@@ -1049,6 +1049,7 @@ body {padding: 2em;}
 <h3>7. 停止监控并开始下一轮</h3>
 <p>点击 <strong>Stop Monitoring</strong>，或按 <code>Ctrl+T</code>。程序会停止读取并关闭数据文件，随后恢复可修改的设置。</p>
 <p>普通模式下，如果文件名在 <code>.csv</code> 前以下划线和三至五位数字结尾，停止监控后，输入框中的编号会自动加 1，位数保持不变。例如，<code>Run_099.csv</code> 变为 <code>Run_100.csv</code>，<code>Run_0099.csv</code> 变为 <code>Run_0100.csv</code>，<code>Run_00099.csv</code> 变为 <code>Run_00100.csv</code>。其他格式的文件名保持不变。</p>
+<p>如果停止时仍有电流表显示 LOST，程序会保留当前文件名和编号。排除故障后，选择 Append 可在同一文件中追加新一轮数据。如果已恢复有效采集再停止，编号会照常递增。</p>
 <p>当编号达到当前位数的最大值时，程序会从零重新开始。例如，<code>999</code> 之后是 <code>000</code>，<code>9999</code> 之后是 <code>0000</code>，<code>99999</code> 之后是 <code>00000</code>。只有重新从零开始时，程序才会跳过已有的同名文件。</p>
 <p>开始下一轮前，请重新确认文件名和保存模式，再点击 <strong>Start Monitoring</strong>。每次启动都会重新计算本次运行时间和累计电荷；即使追加到同一文件，也不会接着上一轮的积分值累加。</p>
 <h2>额外功能</h2>
@@ -1096,7 +1097,7 @@ body {padding: 2em;}
 <p>过滤以一次采集的整组数据为单位。在双通道模式下，只要任一通道读数无效，本次两个通道的数据都不会显示、写入文件或参与积分，以保持 CSV 中的双通道数据对齐。通信失败或读数被过滤后，恢复的第一组有效读数会写入 CSV，并作为下一次积分的起点。缺测区间不补算电荷。</p>
 <p>阈值设为 <strong>0</strong> 表示关闭该通道的幅值上限过滤；<code>NaN</code>、<code>Inf</code> 等无效数值仍会被丢弃。</p>
 <h3>设置状态指示灯和报警音</h3>
-<p>主界面中，每个通道的电流读数旁都有状态指示灯。它根据采集到的有效读数判断信号状态：</p>
+<p>主界面中，每个通道的电流读数旁都有状态指示灯。指示灯同时显示通信状态和电流异常。</p>
 
 
 
@@ -1130,9 +1131,11 @@ body {padding: 2em;}
 
 
 
-<table><thead><tr><th>状态</th><th>含义</th></tr></thead><tbody><tr><td><strong>RUN</strong>（绿色）</td><td>当前未触发信号异常提醒</td></tr><tr><td><strong>PEAK</strong>（红色闪烁）</td><td>电流幅值相对历史基准明显升高，仅用于直流模式</td></tr><tr><td><strong>DROP</strong>（橙色闪烁）</td><td>电流幅值相对历史基准明显降低，仅用于直流模式</td></tr><tr><td><strong>ZERO</strong>（深红色闪烁）</td><td>电流幅值低于零值阈值，并满足当前模式的报警条件</td></tr><tr><td><strong>STOP</strong>（灰色）</td><td>未在监控</td></tr><tr><td><strong>OFF</strong></td><td>通道或该通道的状态监控已禁用</td></tr></tbody></table>
-<p>点击指示灯可以手动清除当前的 PEAK、DROP 或 ZERO 警告。如果后续读数仍满足报警条件，警告可能再次出现。连接中断时还应查看日志，不能仅凭指示灯判断设备是否正常通信。</p>
-<p>打开 <strong>Run → Status Monitor Settings</strong>，可分别配置两个通道的状态监控。对话框顶部的 <strong>Alarm Sound</strong> 是全局报警音开关，默认开启；出现 ZERO 状态时，每 3 秒播放一次系统提示音，状态恢复后停止。</p>
+<table><thead><tr><th>状态</th><th>含义</th></tr></thead><tbody><tr><td><strong>RUN</strong>（绿色）</td><td>当前未触发信号异常提醒</td></tr><tr><td><strong>PEAK</strong>（红色闪烁）</td><td>电流幅值相对历史基准明显升高，仅用于直流模式</td></tr><tr><td><strong>DROP</strong>（橙色闪烁）</td><td>电流幅值相对历史基准明显降低，仅用于直流模式</td></tr><tr><td><strong>ZERO</strong>（深红色闪烁）</td><td>电流幅值低于零值阈值，并满足当前模式的报警条件</td></tr><tr><td><strong>WAIT</strong>（黄色）</td><td>等待一组有效读数，暂停写入和积分</td></tr><tr><td><strong>LOST</strong>（深红色闪烁）</td><td>该通道通信中断，请检查电流表、接线和端口</td></tr><tr><td><strong>STOP</strong>（灰色）</td><td>未在监控</td></tr><tr><td><strong>OFF</strong></td><td>通道或该通道的状态监控已禁用</td></tr></tbody></table>
+<p>点击指示灯可以手动清除当前的 PEAK、DROP 或 ZERO 警告。如果后续读数仍满足报警条件，警告可能再次出现。LOST 优先级最高，点击指示灯或关闭通道的电流状态监控都不能清除它。</p>
+<p>打开 <strong>Run → Status Monitor Settings</strong>，可分别配置两个通道的状态监控。对话框顶部的 <strong>Alarm Sound</strong> 是全局报警音开关，默认开启。关闭声音后，指示灯和断连时保留编号的规则仍然生效。</p>
+<p>ZERO 每 3 秒响一次。缺少有效读数时，旧的 ZERO 提示音立即停止。串口报断开或 TCP 对端关闭时立即显示 LOST。超时或坏帧导致连续 1 秒没有有效响应时，程序在达到阈值的首次采样检查中显示 LOST。采样间隔超过 1 秒时，提示可能稍晚。仅电流超限不会触发断连报警。</p>
+<p>只要有一路显示 LOST，每秒就会响一组高、低、高短音。无法播放专用声音时，程序会改用快速的系统提示音。所有断连通道恢复有效读数或停止监控后，断连报警停止。恢复采集后，程序根据新读数重新判断 ZERO。</p>
 <p><strong>监测直流信号</strong></p>
 <p>启用 <strong>Enable Status Monitor</strong>，保持 <strong>Pulse Mode</strong> 未勾选，再根据正常信号范围调整以下参数：</p>
 
@@ -1350,8 +1353,8 @@ body {padding: 2em;}
 
 
 
-<table><thead><tr><th>提示或现象</th><th>建议检查</th></tr></thead><tbody><tr><td><code>no data for ~5s</code></td><td>检查电流表供电、串口线或网络连接，以及设备是否被其他程序占用</td></tr><tr><td><code>repeated frame CRC/format errors</code></td><td>检查波特率和接线；设备持续返回了校验或格式不正确的响应</td></tr><tr><td><code>Save Status</code> 显示文件打开或写入失败</td><td>检查保存目录、写入权限和磁盘可用空间</td></tr><tr><td><code>memory helper exited</code></td><td>取消后重新启用 GDDAQ 内存联动</td></tr></tbody></table>
-<p>持续无响应、CRC 校验错误、帧格式错误或持续无效读数通常在约 5 秒后产生 WARNING，恢复后记录 INFO。这类提示会合并重复异常，避免偶发通信问题反复刷屏。</p>
+<table><thead><tr><th>提示或现象</th><th>建议检查</th></tr></thead><tbody><tr><td><code>no valid response for ~1s</code></td><td>检查电流表供电、串口线或网络连接，以及设备是否被其他程序占用</td></tr><tr><td><code>repeated frame CRC/format errors</code></td><td>检查波特率和接线；设备持续返回了校验或格式不正确的响应</td></tr><tr><td><code>Save Status</code> 显示文件打开或写入失败</td><td>检查保存目录、写入权限和磁盘可用空间</td></tr><tr><td><code>memory helper exited</code></td><td>取消后重新启用 GDDAQ 内存联动</td></tr></tbody></table>
+<p>检测到串口断开或 TCP 对端关闭时立即记录 WARNING。连续 1 秒没有有效响应时，程序在采样检查时记录断连警告。持续的 CRC 校验错误、帧格式错误或无效读数仍在约 5 秒后记录相应的诊断信息。恢复有效读数后记录 INFO。这类提示会合并重复异常，避免偶发通信问题反复刷屏。</p>
 <p>PEAK、DROP、ZERO 仅通过状态指示灯和相应报警音提示，不写入事件日志。逐行保存和绘图刷新也不会产生事件日志，因此排查时应同时观察读数、指示灯、保存状态和日志。</p>
 <h2>附录：DAQ_Master 状态文件格式</h2>
 <p>DAQ_Master 通过 <code>/tmp/daq_status.txt</code> 向电流监控程序提供状态。通常由 DAQ_Master 自动更新此文件，用户无需手动编辑。</p>

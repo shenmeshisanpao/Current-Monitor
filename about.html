@@ -1,7 +1,7 @@
 <div style="font-family: Arial, sans-serif; line-height: 1.6;">
 <center>
 <h2 style="color: #2E86AB; margin-bottom: 10px;">Real-Time Current Monitoring System</h2>
-<p><b>Version 1.1.4</b></p>
+<p><b>Version 1.1.5</b></p>
 <p>Supported meter: 創鴻高精度智能盤面表 DM4D-An-Rs</p>
 <p><b>Developer:</b> ZhiCheng Zhang</p>
 <p><b>Email:</b> <a href="mailto:zhangzhicheng@cnncmail.cn">zhangzhicheng@cnncmail.cn</a></p>
@@ -24,6 +24,13 @@
 <p style="color: #666;">Entries describe changes made at each release. Later entries may replace earlier settings or behavior.</p>
 
 <div style="margin-left: 15px;">
+
+<h4 style="color: #4A90E2; margin-bottom: 5px;">v1.1.5 (2026-12-25)</h4>
+<ul style="margin-top: 5px; margin-bottom: 15px;">
+    <li><b>LOST</b> flashes on the affected channel when the serial port or TCP connection reports a disconnect, or when a sampling check finds no valid response for 1 second. A rapid three-tone alarm takes priority over ZERO.</li>
+    <li><b>WAIT</b> indicates that a valid sample or channel pair is missing. The previous ZERO alarm stops immediately. Current alarms resume based on fresh readings.</li>
+    <li><b>Manual recording</b> keeps the current CSV number if you stop while a meter is LOST. Select Append to continue in the same file. DAQ recording still follows the external run number.</li>
+</ul>
 
 <h4 style="color: #4A90E2; margin-bottom: 5px;">v1.1.4 (2026-12-22)</h4>
 <ul style="margin-top: 5px; margin-bottom: 15px;">

@@ -69,6 +69,7 @@ def env(app, tmp_path, monkeypatch):
         monkeypatch.setattr(cm.QMessageBox, name, Mock(return_value=cm.QMessageBox.Yes))
     monkeypatch.setattr(cm.QApplication, "beep", Mock())
     w = e.w = cm.RealTimePlotApp()
+    w.disconnect_tone = Mock(spec=cm.DisconnectTone)
     w.log_bus._entries.clear()
     w.timer.stop()
     e.ports = w.serialport1, w.serialport2
@@ -212,6 +213,31 @@ def test_late_serial_frame(env):
     finally:
         w.stop_monitoring(source="shutdown")
         os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="PTY")
+def test_serial_unplug_during_buffer_reset(env):
+    import pty
+
+    w = env.w
+    master, slave = pty.openpty()
+    try:
+        w.single_mode_action.trigger()
+        w.serialport1 = env.ports[0]
+        w.port1_input.setText(os.ttyname(slave))
+        env.start()
+        os.close(master)
+        master = None
+        env.sample(0.1)
+        assert w.status_label1.text() == "LOST"
+        w.disconnect_tone.play.assert_called_once()
+        w.stop_button.click()
+        assert w.filename == "Run_0000.csv"
+    finally:
+        w.stop_monitoring(source="shutdown")
+        if master is not None:
+            os.close(master)
         os.close(slave)
 
 
@@ -1119,6 +1145,13 @@ def test_real_tcp_frame_pair(env):
         for thread in threads:
             thread.join(2)
     assert rows(w.filename)[0][2:] == [1.0, 2.0, 1.0, 2.0]
+    # Both peers have closed cleanly. EOF must not wait for the no-data timeout.
+    env.sample(0.1)
+    assert w.status_label1.text() == w.status_label2.text() == "LOST"
+    w.disconnect_tone.play.assert_called_once()
+    assert len(rows(w.filename)) == 1
+    w.stop_button.click()
+    assert w.filename == "Run_0000.csv"
 
 
 def test_helper_cancel_cleans_flag(env, monkeypatch):
@@ -1137,6 +1170,138 @@ def test_second_alarm_survives_clear(env):
     assert env.w.alarm_active and env.w.status_label2.text() == "ZERO"
 
 
+@pytest.mark.parametrize("failure", ["read", "write"])
+def test_disconnect_preempts_zero_and_keeps_filename(env, failure):
+    w = env.w
+    env.a.value = 0
+    w.filename_input.setText("Run_0099.csv")
+    env.start()
+    env.sample()
+    assert w.alarm_timer.interval() == 3000
+    cm.QApplication.beep.assert_called_once()
+    before = Path(w.filename).read_bytes()
+    original = getattr(env.a, failure)
+    setattr(env.a, failure, Mock(side_effect=cm.serial.SerialException("unplugged")))
+    env.sample(0.1)
+    assert w.status_label1.text() == "LOST" and w.status_label1.blink_timer.isActive()
+    assert "---" in w.current1_label.text()
+    assert w.monitor1.warning_state != "ZERO"
+    assert w.alarm_active and w.alarm_timer.interval() < 3000
+    assert w.disconnect_tone.play.call_count == 1
+    w.status_label1.clicked.emit()
+    env.sample()
+    assert w.status_label1.text() == "LOST"
+    assert w.disconnect_tone.play.call_count == 1
+    w.alarm_timer.timeout.emit()
+    assert w.disconnect_tone.play.call_count == 2
+    cm.QApplication.beep.assert_called_once()
+    w.stop_button.click()
+    assert not w.alarm_active and not w.alarm_timer.isActive()
+    w.disconnect_tone.stop.assert_called_once()
+    assert w.filename == w.filename_input.text() == "Run_0099.csv"
+    assert Path(w.filename).read_bytes() == before and w.file_handle is None
+    setattr(env.a, failure, original)
+    env.start()
+    env.sample()
+    w.stop_button.click()
+    assert w.filename == "Run_0100.csv"
+
+
+def test_missing_pair_silences_zero_until_disconnect_or_recovery(env):
+    w = env.w
+    env.a.value = 0
+    env.start()
+    env.sample()
+    env.b.value = None
+    env.sample(0.25)
+    assert not w.alarm_active and not w.alarm_timer.isActive()
+    assert w.status_label1.text() == "WAIT"
+    env.sample(0.75)
+    assert w.status_label2.text() == "LOST"
+    w.disconnect_tone.play.assert_called_once()
+    env.a.value = None
+    env.sample(1)
+    env.b.value = 0
+    env.sample()
+    assert w.status_label1.text() == "LOST" and w.status_label2.text() == "WAIT"
+    w.disconnect_tone.stop.assert_not_called()
+    cm.QApplication.beep.assert_called_once()
+    env.a.value = 1
+    env.sample()
+    assert w.status_label2.text() == "ZERO"
+    w.disconnect_tone.stop.assert_called_once()
+    assert w.alarm_timer.interval() == 3000 and cm.QApplication.beep.call_count == 2
+    assert len(rows(w.filename)) == 2 and w.column_int1 == 0
+    w.stop_button.click()
+    assert w.filename == "Run_0001.csv"
+
+
+def test_lost_channel_independent_of_threshold_monitor_and_sound_switch(env):
+    w = env.w
+    w.single_mode_action.trigger()
+    w.monitor1.enabled = False
+    w.alarm_enabled = False
+    env.start()
+    env.a.value = None
+    env.sample(5)
+    assert w.status_label1.text() == "LOST" and w.status_label2.text() == "OFF"
+    assert not w.alarm_active
+    for enabled in (True, False):
+        def change():
+            dialog = env.app.activeModalWidget()
+            dialog.alarm_cb.setChecked(enabled)
+            dialog.accept()
+
+        cm.QTimer.singleShot(0, change)
+        w.open_monitor_settings()
+        assert w.alarm_active == enabled and w.status_label1.text() == "LOST"
+    w.disconnect_tone.play.assert_called_once()
+    w.disconnect_tone.stop.assert_called_once()
+    w.stop_button.click()
+    assert w.filename == "Run_0000.csv"
+
+
+def test_invalid_reading_is_not_a_disconnect(env):
+    w = env.w
+    env.start()
+    env.a.value = 5000
+    env.sample(6)
+    env.a.value = None
+    env.sample(0.25)
+    assert not w.alarm_active and w.status_label1.text() != "LOST"
+    env.a.value = 1
+    env.sample()
+    w.stop_button.click()
+    assert w.filename == "Run_0001.csv"
+
+
+def test_disconnect_falls_back_to_fast_beeps_and_stops_on_daq_change(env):
+    w = env.w
+    env.link(master=True)
+    env.daq(3)
+    w.disconnect_tone.play.return_value = False
+    env.a.value = None
+    env.sample(5)
+    assert 0 < w.alarm_timer.interval() < 1000
+    cm.QApplication.beep.assert_called_once()
+    env.daq(4)
+    assert not w.alarm_active and not w.alarm_timer.isActive()
+    assert w.filename.endswith("run_0004.csv")
+    assert w.status_label1.text() == "INIT"
+
+
+def test_disconnect_tone_has_three_distinct_pulses():
+    tone = cm.DisconnectTone
+    samples = cm.np.frombuffer(tone.samples(), dtype="<i2")
+    assert len(samples) == tone.RATE * 460 // 1000
+    for start, expected in [(0, 1600), (170, 950), (340, 1600)]:
+        offset = tone.RATE * start // 1000
+        pulse = samples[offset:offset + tone.RATE * 120 // 1000]
+        spectrum = abs(cm.np.fft.rfft(pulse))
+        assert spectrum.argmax() * tone.RATE / len(pulse) == pytest.approx(expected)
+        assert not samples[offset + len(pulse):offset + tone.RATE * 170 // 1000].any()
+
+
 def test_crc_warning_elapsed(env):
     env.start()
     env.a.read = lambda n: b"\x01\x03\x04" + b"\x00" * 6
@@ -1144,9 +1309,11 @@ def test_crc_warning_elapsed(env):
         env.sample()
     assert env.w.crc_err_warned[1]
     assert not env.w.crc_err_warned[2]
+    assert env.w.status_label1.text() == "LOST"
     env.a.read = lambda n: frame(1)
     env.sample()
     assert not env.w.crc_err_warned[1]
+    assert not env.w.alarm_active
 
 
 @pytest.mark.skipif(os.name != "posix", reason="PTY")
@@ -1260,7 +1427,23 @@ def test_serial_after_timeout_gets_new_response(env):
         os.close(slave)
 
 
-def test_slow_sampling_no_data_warns_after_five_seconds(env):
+@pytest.mark.parametrize("reply", [b"", b"\x01\x03\x04" + b"\x00" * 6])
+def test_meter_loss_after_one_second_without_a_valid_response(env, reply):
+    w = env.w
+    env.start()
+    env.sample(2)
+    env.a.read = lambda n: reply
+    env.sample(0.99)
+    assert w.status_label1.text() == "WAIT" and not w.alarm_active
+    env.sample(0.01)
+    assert w.status_label1.text() == "LOST" and w.alarm_active
+    assert "no valid response for ~1s" in w.log_bus.get_latest_text()
+    w.disconnect_tone.play.assert_called_once()
+    w.stop_button.click()
+    assert w.filename == "Run_0000.csv"
+
+
+def test_slow_sampling_warns_at_first_failed_poll_past_deadline(env):
     env.w.update_interval = 5000
     env.start()
     env.a.value = None
