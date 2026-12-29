@@ -726,7 +726,9 @@ import math
 import getpass
 import tempfile
 import atexit
+import glob
 import serial
+from serial.tools import list_ports
 import numpy as np
 import shutil
 import errno
@@ -767,7 +769,7 @@ rcParams['grid.alpha'] = 0.7
 
 # 应用版本号 (与 about.html 中显示的版本保持一致)
 # Application version (kept in sync with the version shown in about.html)
-VERSION = "v1.1.5"
+VERSION = "v1.1.6"
 METER_RESPONSE_TIMEOUT = 1.0  # Seconds since the last complete, validated frame.
 
 # 单位到 mA 的转换系数 (模块级常量, 供主窗口与设置对话框共用)
@@ -1410,7 +1412,7 @@ class MonitorSettingsDialog(QDialog):       #类: 设置对话框
         # 报警音开关 (全局)
         self.alarm_cb = QtWidgets.QCheckBox("Alarm Sound (ZERO and meter disconnect)")
         self.alarm_cb.setChecked(self.alarm_enabled)
-        self.alarm_cb.setToolTip("ZERO beeps every 3 seconds. A lost meter takes priority and sounds a rapid alert.")
+        self.alarm_cb.setToolTip("ZERO beeps every 3 seconds. A lost meter takes priority and repeats three quick system beeps.")
         layout.addWidget(self.alarm_cb)
 
         # 创建两个标签页分别设置两个通道
@@ -1710,85 +1712,52 @@ class GDDAQSettingsDialog(QDialog):      # 类: GDDAQ 设置对话框
         )
 
 
-class DisconnectTone:
-    """Play three alternating pitches without external audio files or blocking sleeps."""
+class UsbMeter:
+    """Remember the USB adapter, independently of its current ttyUSB number."""
 
-    RATE = 44100
+    def __init__(self, info):
+        self.identity = {
+            field: getattr(info, field)
+            for field in ("vid", "pid", "serial_number", "location")
+            if getattr(info, field) is not None
+        }
+        target = os.path.realpath(info.device)
+        self.paths = [link for link in glob.glob("/dev/serial/by-path/*")
+                      if os.path.realpath(link) == target]
 
-    def __init__(self):
-        self.output = None
-        self.buffer = None
-        self.player = None
+    @staticmethod
+    def ports():
+        try:
+            return [p for p in list_ports.comports()
+                    if re.fullmatch(r"ttyUSB[0-9]+", os.path.basename(p.device))]
+        except (OSError, TypeError, ValueError):
+            # sysfs entries can disappear mid-scan, including numeric VID/PID files.
+            return []
 
     @classmethod
-    def samples(cls):
-        # 120 ms tones, 50 ms gaps. Fade the edges to avoid clicks.
-        t = np.arange(cls.RATE * 120 // 1000) / cls.RATE
-        envelope = np.minimum(1.0, np.minimum(t, t[-1] - t) / 0.005)
-        high = np.sin(2 * np.pi * 1600 * t) * envelope
-        low = np.sin(2 * np.pi * 950 * t) * envelope
-        gap = np.zeros(cls.RATE * 50 // 1000)
-        pcm = np.concatenate((high, gap, low, gap, high))
-        return (pcm * 18000).astype("<i2").tobytes()
+    def capture(cls, path):
+        target = os.path.realpath(path)
+        ports = cls.ports()
+        for info in ports:
+            if os.path.realpath(info.device) == target:
+                meter = cls(info)
+                # A model number alone cannot identify a particular adapter.
+                if (info.location or meter.paths or info.serial_number) and meter.find_port(ports):
+                    return meter
+        return None
 
-    def _prepare(self):
-        # Some Linux Qt builds ship without the audio plugin.
-        aplay = shutil.which("aplay") if sys.platform.startswith("linux") else None
-        if aplay:
-            self.player = QtCore.QProcess()
-            self.player.setProgram(aplay)
-            self.player.setArguments(["-q", "-t", "raw", "-f", "S16_LE", "-c", "1",
-                                      "-r", str(self.RATE)])
-            return True
-
-        from PyQt5.QtMultimedia import QAudioDeviceInfo, QAudioFormat, QAudioOutput
-        device = QAudioDeviceInfo.defaultOutputDevice()
-        fmt = QAudioFormat()
-        fmt.setCodec("audio/pcm")
-        fmt.setSampleRate(self.RATE)
-        fmt.setChannelCount(1)
-        fmt.setSampleSize(16)
-        fmt.setSampleType(QAudioFormat.SignedInt)
-        fmt.setByteOrder(QAudioFormat.LittleEndian)
-        if device.isNull() or not device.isFormatSupported(fmt):
-            return False
-        self.output = QAudioOutput(device, fmt)
-        return True
-
-    def play(self):
-        try:
-            if self.buffer is None:
-                if not self._prepare():
-                    return False
-                self.buffer = QtCore.QBuffer()
-                self.buffer.setData(self.samples())
-                self.buffer.open(QtCore.QIODevice.ReadOnly)
-            if self.player is not None:
-                if (self.player.state() != QtCore.QProcess.NotRunning or
-                        self.player.exitCode() or self.player.error() == QtCore.QProcess.FailedToStart):
-                    self.stop()
-                    return False
-                self.player.start()
-                self.player.write(self.buffer.data())
-                self.player.closeWriteChannel()
-                return True
-            self.output.reset()
-            self.buffer.seek(0)
-            self.output.start(self.buffer)
-            return self.output.error() == 0
-        except (ImportError, OSError, RuntimeError):
-            return False
-
-    def stop(self):
-        if self.player is not None:
-            if self.player.state() != QtCore.QProcess.NotRunning:
-                self.player.kill()
-                self.player.waitForFinished(100)
-            self.player = None
-        if self.output is not None:
-            self.output.reset()
-            self.output = None
-        self.buffer = None
+    def find_port(self, ports=None):
+        if ports is None:
+            ports = self.ports()
+        targets = {os.path.realpath(link) for link in self.paths}
+        matches = []
+        for port in ports:
+            if any(getattr(port, field) != value for field, value in self.identity.items()):
+                continue
+            if targets and os.path.realpath(port.device) not in targets:
+                continue
+            matches.append(port.device)
+        return matches[0] if len(matches) == 1 else None
 
 
 class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
@@ -1889,9 +1858,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # A single timer owns both sounds. Only one alarm can be active.
         self.alarm_enabled = True
         self._alarm_kind = None
-        self._use_beep = False
-        self.disconnect_tone = DisconnectTone()
+        self._alarm_step = 0
         self.alarm_timer = QTimer(self)
+        self.alarm_timer.setSingleShot(True)
         self.alarm_timer.timeout.connect(self.on_alarm_tick)
 
         # 脉冲提醒对话框引用 (非模态对话框需持有引用防止被GC回收)
@@ -1954,6 +1923,10 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         # About / Tutorial 对话框单实例引用 (非模态, 可同时操作主窗口)
         self._about_dialog = None
         self._tutorial_dialog = None
+        self._usb_meter = None
+        self.usb_retry_timer = QTimer(self)
+        self.usb_retry_timer.setSingleShot(True)
+        self.usb_retry_timer.timeout.connect(self._retry_usb)
         self._reset_communication()
         self._session_id = 0
         self._closing = False
@@ -2050,6 +2023,16 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.single_mode_action.setShortcut('Ctrl+Shift+S')
         self.single_mode_action.setToolTip("Enable to monitor only Channel 1. Cannot be changed while running.")
         run_menu.addAction(self.single_mode_action)
+
+        self.usb_reconnect_action = QtWidgets.QAction("Auto Reconnect USB (Single Channel)", self)
+        self.usb_reconnect_action.setCheckable(True)
+        self.usb_reconnect_action.setChecked(True)
+        self.usb_reconnect_action.toggled.connect(self._forget_usb_meter)
+        self.port1_input.textEdited.connect(self._forget_usb_meter)
+        self.usb_reconnect_action.setToolTip(
+            "Linux only. Reconnect CH1 on the same physical USB port if its ttyUSB number changes.")
+        run_menu.addAction(self.usb_reconnect_action)
+        self._refresh_usb_option()
 
         peak_menu = run_menu.addMenu("Pulse Peak")
         self.peak_action = peak_menu.addAction("Show Peak Current")
@@ -2158,9 +2141,19 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         about_action.setShortcut('Ctrl+A')
         help_menu.addAction(about_action)
 
+    def _forget_usb_meter(self):
+        self._usb_meter = None
+
+    def _refresh_usb_option(self):
+        self.usb_reconnect_action.setEnabled(
+            sys.platform.startswith("linux") and self.single_channel_mode
+            and self.connection_mode == "serial" and not self.run_stat)
+
     def toggle_single_mode(self):
         """切换单通道/双通道模式"""
         self.single_channel_mode = self.single_mode_action.isChecked()
+        self._forget_usb_meter()
+        self._refresh_usb_option()
         
         # 视觉反馈：禁用/启用通道2的输入框和测试按钮
         is_dual = not self.single_channel_mode
@@ -2222,6 +2215,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self._set_save_status("DAQ_Master Mode: Waiting for signal...", 'blue')
         else:
             self.active_daq_mode = None
+            self._forget_usb_meter()
             self.gddaq_connect_action.setEnabled(True)   # 恢复对方入口
 
             # 关闭模式：停止定时器，恢复输入框
@@ -2638,6 +2632,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             # 关闭模式
             self.gddaq_timer.stop()
             self.active_daq_mode = None
+            self._forget_usb_meter()
             self.gddaq_proc_alive_last = None     # 清除进程存活边沿检测基准 (clear liveness baseline)
             # 内存法: 先停 root helper (删停止标志 + 信号兜底), 再走共用恢复逻辑
             # (Memory mode: stop the root helper first, then the common restore path)
@@ -3674,6 +3669,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             return
 
         self.connection_mode = mode
+        self._forget_usb_meter()
+        self._refresh_usb_option()
         
         if mode == "network":
             self.port1_label.setText("Channel 1 Address (IP:Port):")
@@ -3706,6 +3703,12 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.log_bus.log("INFO", f"Connection mode switched to {mode}")
 
     def _reset_communication(self):
+        self.usb_retry_timer.stop()
+        # A new linked run must not inherit a tty number now owned by another device.
+        if self.active_daq_mode is None:
+            self._forget_usb_meter()
+        self._usb_retry_since = None
+        self._usb_retry_error = None
         self._last_valid = {}
         self._last_response = {}
         self._disconnected_channels = set()
@@ -3726,6 +3729,74 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             port.timeout = serial_timeout
             port.write_timeout = 0.1
 
+    def _usb_node_is_current(self):
+        # is_open stays true after unplug, even when the same name has been reused.
+        port = self.serialport1
+        try:
+            return port.is_open and os.path.samefile(port.fileno(), port.port)
+        except OSError:
+            return False
+
+    def _open_ch1(self, path, meter):
+        port = self.serialport1
+        if port.is_open:
+            port.close()
+        port.port = path
+        port.open()
+        # A tty number may be reused between enumeration and open().
+        if meter and (meter.find_port() != path or not self._usb_node_is_current()):
+            raise OSError("CH1 USB adapter changed during open")
+
+    def _schedule_usb_retry(self):
+        elapsed = time.monotonic() - self._usb_retry_since
+        self.usb_retry_timer.start(500 if elapsed < 10 else 2000)
+
+    def _begin_usb_retry(self):
+        if self._usb_retry_since is None:
+            self._usb_retry_since = time.monotonic()
+            self._usb_retry_error = None
+            self.log_bus.log("INFO", f"Channel 1: searching for USB meter ({self.serialport1.port})")
+        try:
+            self.serialport1.close()
+        except METER_IO_ERRORS as exc:
+            self._report_usb_error(exc)
+        self._schedule_usb_retry()
+
+    def _report_usb_error(self, error):
+        message = f"Channel 1: cannot reconnect {self.serialport1.port} ({error})"
+        if message != self._usb_retry_error:
+            self._usb_retry_error = message
+            self.log_bus.log("WARNING", message)
+
+    def _retry_usb(self):
+        """Probe only the original device, using the normal CH1 validation and CSV path."""
+        if not self.run_stat or self._closing or not self._usb_meter or self._usb_retry_since is None:
+            return
+        self.usb_retry_timer.stop()
+        try:
+            if not self.serialport1.is_open:
+                candidate = self._usb_meter.find_port()
+                if not candidate:
+                    self._schedule_usb_retry()
+                    return
+                self._open_ch1(candidate, self._usb_meter)
+            elif not self._usb_node_is_current():
+                self._begin_usb_retry()
+                return
+        except METER_IO_ERRORS as exc:
+            self._report_usb_error(exc)
+            self._begin_usb_retry()
+            return
+
+        # Keep a live port open while waiting for the first usable reading.
+        self._resync_until[1] = None
+        self.update_data()
+        if self._usb_retry_since is not None:
+            if not self.usb_retry_timer.isActive():
+                self._schedule_usb_retry()
+        elif self.timer.isActive():
+            self.timer.start(self.update_interval)
+
     def _mark_disconnected(self, channel, reason):
         if channel not in self._disconnected_channels:
             self._disconnected_channels.add(channel)
@@ -3736,6 +3807,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         if isinstance(error, METER_IO_ERRORS) and not isinstance(
                 error, (socket.timeout, TimeoutError, serial.SerialTimeoutException)):
             self._mark_disconnected(channel, error)
+            if channel == 1 and self._usb_meter:
+                self._begin_usb_retry()
 
     def _comm_status(self, channel, responding, valid):
         """A complete over-limit frame proves communication, but is not a usable sample."""
@@ -3745,9 +3818,21 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
             self._last_response[channel] = now
         elif now - self._last_response[channel] >= METER_RESPONSE_TIMEOUT:
             self._mark_disconnected(channel, f"no valid response for ~{METER_RESPONSE_TIMEOUT:g}s")
+            # A quiet meter or bad CRC alone does not justify switching ports.
+            if (channel == 1 and self._usb_meter and self._usb_retry_since is None
+                    and not self._usb_node_is_current()):
+                self._begin_usb_retry()
 
         if valid:
-            if warned:
+            if channel == 1 and self._usb_meter and self.port1_input.text() != self.serialport1.port:
+                self.log_bus.log("INFO", f"Channel 1: USB port changed "
+                                         f"({self.port1_input.text()} -> {self.serialport1.port})")
+                self.port1_input.setText(self.serialport1.port)
+            if channel == 1 and self._usb_retry_since is not None:
+                elapsed = now - self._usb_retry_since
+                self.log_bus.log("INFO", f"Channel 1: data resumed on {self.serialport1.port} after {elapsed:.1f}s")
+                self._usb_retry_since = None
+            elif warned:
                 self.log_bus.log("INFO", f"Channel {channel}: data resumed")
             self._disconnected_channels.discard(channel)
             self._last_valid[channel] = now
@@ -3943,13 +4028,23 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 "Please use different ports, or enable Single Channel Mode.")
             return
 
+        auto_usb = self.usb_reconnect_action.isEnabled() and self.usb_reconnect_action.isChecked()
+        meter = self._usb_meter if auto_usb and source != "manual" else None
+        if meter:
+            addr1 = meter.find_port()
+            if not addr1:
+                self._report_start_error(source, "Waiting for the original CH1 USB adapter")
+                return
+
         try:
             if self.connection_mode == "serial":
                 # 串口模式
                 self._configure_timeouts()
-                self.serialport1.port = addr1
-                if self.serialport1.is_open: self.serialport1.close()
-                self.serialport1.open()
+                self._open_ch1(addr1, meter)
+                if auto_usb and not meter:
+                    meter = UsbMeter.capture(addr1)
+                    if meter and not self._usb_node_is_current():
+                        raise OSError("CH1 USB adapter changed during startup")
                 self.serialport1.reset_input_buffer()
                 
                 if not self.single_channel_mode:
@@ -3990,6 +4085,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                                      (self._data_file_error or "open cancelled"))
             return
         
+        self._usb_meter = meter
         self.run_stat = True
         self._session_id += 1
         self._start_error_key = None
@@ -4000,6 +4096,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         
         # 运行时禁止切换模式
         self.single_mode_action.setEnabled(False)
+        self._refresh_usb_option()
         # 运行时禁止调整更新间隔
         self.update_interval_action.setEnabled(False)
         # 运行时禁止设置单位和阈值
@@ -4066,6 +4163,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         self.timer.start(self.update_interval)                        
         print("Monitoring Started")
         self.log_bus.log("INFO", f"Monitoring started ({source})")
+        if auto_usb and not meter and os.path.basename(os.path.realpath(addr1)).startswith("ttyUSB"):
+            self.log_bus.log("WARNING", f"Channel 1: no unique USB identity for {addr1}, auto reconnect unavailable")
     
     def _close_connections(self):
         """Close serial ports and sockets on normal stop or startup rollback."""
@@ -4151,6 +4250,7 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
 
         # 停止后允许切换模式
         self.single_mode_action.setEnabled(True)
+        self._refresh_usb_option()
         # 停止后允许调整更新间隔
         self.update_interval_action.setEnabled(True)
         # 停止后允许设置单位和阈值
@@ -4572,26 +4672,19 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
         if kind == self._alarm_kind:
             return
         self.alarm_timer.stop()
-        if self._alarm_kind == "LOST":
-            self.disconnect_tone.stop()
         self._alarm_kind = kind
+        self._alarm_step = 0
         if kind is not None:
-            self._use_beep = False
-            self.alarm_timer.setInterval(1000 if kind == "LOST" else 3000)
             self.on_alarm_tick()
-            self.alarm_timer.start()
 
     def on_alarm_tick(self):
-        if self._alarm_kind == "LOST":
-            if not self._use_beep:
-                if self.disconnect_tone.play():
-                    return
-                # Keep a distinct cadence even without an audio backend.
-                self._use_beep = True
-                self.alarm_timer.setInterval(350)
-            QApplication.beep()
-        elif self._alarm_kind == "ZERO":
-            QApplication.beep()
+        if self._alarm_kind is None:
+            return
+        QApplication.beep()
+        # Timer intervals follow each beep. Changing alarms cancels the old rhythm.
+        intervals = (300, 300, 1000) if self._alarm_kind == "LOST" else (3000,)
+        self.alarm_timer.start(intervals[self._alarm_step])
+        self._alarm_step = (self._alarm_step + 1) % len(intervals)
 
     def toggle_pulse_reminder(self):
         """切换脉冲提醒开关"""
@@ -5035,9 +5128,9 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
 
     def update_data(self):
         """定时更新数据 - 支持单/双通道、多单位转换及双轴绘图"""
-        if not self.run_stat:
+        if not self.run_stat or self.usb_retry_timer.isActive():
             return
-        
+
         try:
             # A Modbus RTU response has no transaction ID. After a failed exchange
             # allow a quiet period before flushing and sending the next request.
@@ -5077,6 +5170,8 @@ class RealTimePlotApp(QMainWindow):     # 类: 主应用窗口
                 for channel in channels:
                     label = self.current1_label if channel == 1 else self.current2_label
                     reason = "Disconnected" if channel in self._disconnected_channels else "Waiting"
+                    if self._usb_retry_since is not None:
+                        reason = "Reconnecting..."
                     label.setText(f"Channel {channel} Current: --- ({reason})")
                 if self.peak_action.isChecked():
                     self._refresh_peaks()

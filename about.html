@@ -1,7 +1,7 @@
 <div style="font-family: Arial, sans-serif; line-height: 1.6;">
 <center>
 <h2 style="color: #2E86AB; margin-bottom: 10px;">Real-Time Current Monitoring System</h2>
-<p><b>Version 1.1.5</b></p>
+<p><b>Version 1.1.6</b></p>
 <p>Supported meter: 創鴻高精度智能盤面表 DM4D-An-Rs</p>
 <p><b>Developer:</b> ZhiCheng Zhang</p>
 <p><b>Email:</b> <a href="mailto:zhangzhicheng@cnncmail.cn">zhangzhicheng@cnncmail.cn</a></p>
@@ -24,6 +24,13 @@
 <p style="color: #666;">Entries describe changes made at each release. Later entries may replace earlier settings or behavior.</p>
 
 <div style="margin-left: 15px;">
+
+<h4 style="color: #4A90E2; margin-bottom: 5px;">v1.1.6 (2026-12-29)</h4>
+<ul style="margin-top: 5px; margin-bottom: 15px;">
+    <li><b>Auto Reconnect USB (Single Channel)</b> follows the original Linux USB serial adapter if its ttyUSB number changes or the same port returns. The option is on by default under Run.</li>
+    <li>Recording resumes in the same CSV after a valid reading. Missing time adds no charge. The event log shows port changes and the time spent reconnecting.</li>
+    <li><b>LOST</b> repeats three quick system beeps with a pause between groups. <b>ZERO</b> uses the same system sound once every 3 seconds.</li>
+</ul>
 
 <h4 style="color: #4A90E2; margin-bottom: 5px;">v1.1.5 (2026-12-25)</h4>
 <ul style="margin-top: 5px; margin-bottom: 15px;">

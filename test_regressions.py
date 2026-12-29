@@ -68,8 +68,8 @@ def env(app, tmp_path, monkeypatch):
     for name in ("question", "warning", "critical", "information", "exec_"):
         monkeypatch.setattr(cm.QMessageBox, name, Mock(return_value=cm.QMessageBox.Yes))
     monkeypatch.setattr(cm.QApplication, "beep", Mock())
+    monkeypatch.setattr(cm.list_ports, "comports", lambda: [])
     w = e.w = cm.RealTimePlotApp()
-    w.disconnect_tone = Mock(spec=cm.DisconnectTone)
     w.log_bus._entries.clear()
     w.timer.stop()
     e.ports = w.serialport1, w.serialport2
@@ -231,7 +231,7 @@ def test_serial_unplug_during_buffer_reset(env):
         master = None
         env.sample(0.1)
         assert w.status_label1.text() == "LOST"
-        w.disconnect_tone.play.assert_called_once()
+        cm.QApplication.beep.assert_called_once()
         w.stop_button.click()
         assert w.filename == "Run_0000.csv"
     finally:
@@ -1148,7 +1148,7 @@ def test_real_tcp_frame_pair(env):
     # Both peers have closed cleanly. EOF must not wait for the no-data timeout.
     env.sample(0.1)
     assert w.status_label1.text() == w.status_label2.text() == "LOST"
-    w.disconnect_tone.play.assert_called_once()
+    cm.QApplication.beep.assert_called_once()
     assert len(rows(w.filename)) == 1
     w.stop_button.click()
     assert w.filename == "Run_0000.csv"
@@ -1187,17 +1187,15 @@ def test_disconnect_preempts_zero_and_keeps_filename(env, failure):
     assert "---" in w.current1_label.text()
     assert w.monitor1.warning_state != "ZERO"
     assert w.alarm_active and w.alarm_timer.interval() < 3000
-    assert w.disconnect_tone.play.call_count == 1
+    assert cm.QApplication.beep.call_count == 2
     w.status_label1.clicked.emit()
     env.sample()
     assert w.status_label1.text() == "LOST"
-    assert w.disconnect_tone.play.call_count == 1
+    assert cm.QApplication.beep.call_count == 2
     w.alarm_timer.timeout.emit()
-    assert w.disconnect_tone.play.call_count == 2
-    cm.QApplication.beep.assert_called_once()
+    assert cm.QApplication.beep.call_count == 3
     w.stop_button.click()
     assert not w.alarm_active and not w.alarm_timer.isActive()
-    w.disconnect_tone.stop.assert_called_once()
     assert w.filename == w.filename_input.text() == "Run_0099.csv"
     assert Path(w.filename).read_bytes() == before and w.file_handle is None
     setattr(env.a, failure, original)
@@ -1218,19 +1216,17 @@ def test_missing_pair_silences_zero_until_disconnect_or_recovery(env):
     assert w.status_label1.text() == "WAIT"
     env.sample(0.75)
     assert w.status_label2.text() == "LOST"
-    w.disconnect_tone.play.assert_called_once()
+    assert cm.QApplication.beep.call_count == 2
     env.a.value = None
     env.sample(1)
     env.b.value = 0
     env.sample()
     assert w.status_label1.text() == "LOST" and w.status_label2.text() == "WAIT"
-    w.disconnect_tone.stop.assert_not_called()
-    cm.QApplication.beep.assert_called_once()
+    assert w.alarm_timer.isActive() and cm.QApplication.beep.call_count == 2
     env.a.value = 1
     env.sample()
     assert w.status_label2.text() == "ZERO"
-    w.disconnect_tone.stop.assert_called_once()
-    assert w.alarm_timer.interval() == 3000 and cm.QApplication.beep.call_count == 2
+    assert w.alarm_timer.interval() == 3000 and cm.QApplication.beep.call_count == 3
     assert len(rows(w.filename)) == 2 and w.column_int1 == 0
     w.stop_button.click()
     assert w.filename == "Run_0001.csv"
@@ -1255,8 +1251,8 @@ def test_lost_channel_independent_of_threshold_monitor_and_sound_switch(env):
         cm.QTimer.singleShot(0, change)
         w.open_monitor_settings()
         assert w.alarm_active == enabled and w.status_label1.text() == "LOST"
-    w.disconnect_tone.play.assert_called_once()
-    w.disconnect_tone.stop.assert_called_once()
+    cm.QApplication.beep.assert_called_once()
+    assert not w.alarm_timer.isActive()
     w.stop_button.click()
     assert w.filename == "Run_0000.csv"
 
@@ -1275,11 +1271,10 @@ def test_invalid_reading_is_not_a_disconnect(env):
     assert w.filename == "Run_0001.csv"
 
 
-def test_disconnect_falls_back_to_fast_beeps_and_stops_on_daq_change(env):
+def test_disconnect_beeps_stop_on_daq_change(env):
     w = env.w
     env.link(master=True)
     env.daq(3)
-    w.disconnect_tone.play.return_value = False
     env.a.value = None
     env.sample(5)
     assert 0 < w.alarm_timer.interval() < 1000
@@ -1290,16 +1285,27 @@ def test_disconnect_falls_back_to_fast_beeps_and_stops_on_daq_change(env):
     assert w.status_label1.text() == "INIT"
 
 
-def test_disconnect_tone_has_three_distinct_pulses():
-    tone = cm.DisconnectTone
-    samples = cm.np.frombuffer(tone.samples(), dtype="<i2")
-    assert len(samples) == tone.RATE * 460 // 1000
-    for start, expected in [(0, 1600), (170, 950), (340, 1600)]:
-        offset = tone.RATE * start // 1000
-        pulse = samples[offset:offset + tone.RATE * 120 // 1000]
-        spectrum = abs(cm.np.fft.rfft(pulse))
-        assert spectrum.argmax() * tone.RATE / len(pulse) == pytest.approx(expected)
-        assert not samples[offset + len(pulse):offset + tone.RATE * 170 // 1000].any()
+def test_disconnect_repeats_three_system_beeps_then_pauses(env):
+    w = env.w
+    env.start()
+    env.a.value = None
+    env.sample()
+    beep = cm.QApplication.beep
+    beep.assert_called_once()
+    short = w.alarm_timer.interval()
+    assert 0 < short < 500
+    for count in range(2, 8):
+        w.alarm_timer.timeout.emit()
+        assert beep.call_count == count
+        if count % 3:
+            assert w.alarm_timer.interval() == short
+        else:
+            assert short * 2 < w.alarm_timer.interval() < 3000
+    env.a.value = 1
+    env.sample()
+    assert not w.alarm_timer.isActive()
+    w.alarm_timer.timeout.emit()
+    assert beep.call_count == 7
 
 
 def test_crc_warning_elapsed(env):
@@ -1438,7 +1444,7 @@ def test_meter_loss_after_one_second_without_a_valid_response(env, reply):
     env.sample(0.01)
     assert w.status_label1.text() == "LOST" and w.alarm_active
     assert "no valid response for ~1s" in w.log_bus.get_latest_text()
-    w.disconnect_tone.play.assert_called_once()
+    cm.QApplication.beep.assert_called_once()
     w.stop_button.click()
     assert w.filename == "Run_0000.csv"
 
@@ -1470,3 +1476,343 @@ def test_directory_removed_while_logging(env):
     env.run.rmdir()
     env.w.check_gddaq_status()
     assert not env.w.run_stat
+
+
+@pytest.fixture
+def usb(env, monkeypatch, tmp_path):
+    """Use real pySerial I/O. Substitute only Linux USB enumeration and device nodes."""
+    if not cm.sys.platform.startswith("linux"):
+        pytest.skip("Linux USB serial")
+    import pty
+    import select
+    import threading
+
+    devices = {}
+    scan = Mock(side_effect=lambda: [item[0] for item in devices.values()])
+    monkeypatch.setattr(cm.list_ports, "comports", scan)
+    w = env.w
+    w.single_mode_action.trigger()
+    w.serialport1 = env.ports[0]
+
+    def attach(number, location="1-11", serial_number=None, vid=0x1A86, pid=0x7523):
+        path = tmp_path / f"ttyUSB{number}"
+        master, slave = pty.openpty()
+        path.symlink_to(os.ttyname(slave))
+        info = SimpleNamespace(device=str(path), location=location,
+                               vid=vid, pid=pid, serial_number=serial_number)
+        devices[number] = (info, master, slave)
+        return str(path)
+
+    def unplug(number):
+        info, master, slave = devices.pop(number)
+        os.close(master)
+        os.close(slave)
+        if Path(info.device).is_symlink():
+            Path(info.device).unlink()
+
+    def exchange(number, value, action=None):
+        master = devices[number][1]
+        requests = []
+
+        def reply():
+            if select.select([master], [], [], 0.5)[0]:
+                requests.append(os.read(master, 8))
+                os.write(master, value if isinstance(value, bytes) else frame(value))
+
+        worker = threading.Thread(target=reply, daemon=True)
+        worker.start()
+        (action or env.sample)()
+        worker.join(1)
+        assert requests == [cm.build_request(1, 3, 42, 2)]
+
+    def retry():
+        assert w.usb_retry_timer.isActive()
+        env.advance(w.usb_retry_timer.interval() / 1000)
+        w.usb_retry_timer.timeout.emit()
+
+    yield SimpleNamespace(attach=attach, unplug=unplug, exchange=exchange, retry=retry,
+                          scan=scan, devices=devices)
+    w.stop_monitoring(source="shutdown")
+    for number in list(devices):
+        unplug(number)
+
+
+def test_usb_reconnects_after_renumbering_or_same_number(env, usb):
+    w = env.w
+    w.port1_input.setText(usb.attach(0))
+    w.filename_input.setText("Run_0042.csv")
+    w.serialport1.baudrate = w.baud_rate = 19200
+    env.start()
+    usb.exchange(0, 2)
+    handle = w.file_handle
+    for old, new in [(0, 1), (1, 0), (0, 0)]:
+        charge = w.column_int1
+        previous = rows(w.filename)
+        usb.unplug(old)
+        env.sample(0.1)
+        assert w.status_label1.text() == "LOST" and w.alarm_active
+        assert "Reconnecting" in w.current1_label.text()
+        assert not w.serialport1.is_open
+        assert w.usb_retry_timer.interval() == 500
+        usb.retry()
+        assert not w.serialport1.is_open and rows(w.filename) == previous
+        path = usb.attach(new)
+        usb.exchange(new, 3, usb.retry)
+        assert w.port1_input.text() == path and w.serialport1.baudrate == 19200
+        assert not w.usb_retry_timer.isActive() and not w.alarm_active
+        assert w.status_label1.text() != "LOST"
+        assert w.file_handle is handle and w.column_int1 == charge
+        assert w.filename_input.text() == w.filename == "Run_0042.csv"
+        assert len(rows(w.filename)) == len(previous) + 1
+        assert rows(w.filename)[-1][2] == 3
+        usb.exchange(new, 5)
+        assert w.column_int1 == charge + 4
+    w.stop_button.click()
+    assert w.filename_input.text() == w.filename == "Run_0043.csv"
+
+
+def test_usb_option_only_available_for_linux_single_serial_before_start(env):
+    w = env.w
+    option = w.usb_reconnect_action
+    assert option.isChecked() and not option.isEnabled()
+    w.single_mode_action.trigger()
+    assert option.isEnabled() == cm.sys.platform.startswith("linux")
+    w.mode_network_action.trigger()
+    assert not option.isEnabled()
+    w.mode_serial_action.trigger()
+    assert option.isEnabled() == cm.sys.platform.startswith("linux")
+    env.start()
+    assert not option.isEnabled()
+    w.stop_button.click()
+    assert option.isEnabled() == cm.sys.platform.startswith("linux")
+    w.single_mode_action.trigger()
+    assert not option.isEnabled()
+
+
+@pytest.mark.parametrize("anchor", ["by-path", "serial", "none"])
+def test_usb_missing_location_requires_a_stable_identifier(env, usb, monkeypatch, tmp_path, anchor):
+    import glob
+    link = tmp_path / "pci-usb-0:11:1.0-port0"
+    serial_number = "SN01" if anchor == "serial" else None
+    old = usb.attach(0, location=None, serial_number=serial_number)
+    if anchor == "by-path":
+        link.symlink_to(old)
+        original_glob = glob.glob
+        monkeypatch.setattr(glob, "glob", lambda pattern: [str(link)] if pattern == "/dev/serial/by-path/*"
+                            else original_glob(pattern))
+    w = env.w
+    w.port1_input.setText(old)
+    env.start()
+    usb.exchange(0, 1)
+    usb.unplug(0)
+    env.sample(0.1)
+    new = usb.attach(1, location=None, serial_number=serial_number)
+    if anchor == "none":
+        assert not w.usb_retry_timer.isActive()
+        assert w.status_label1.text() == "LOST"
+        return
+    if anchor == "by-path":
+        link.unlink()
+        link.symlink_to(new)
+    usb.attach(2, location=None, serial_number="other" if serial_number else None)
+    usb.exchange(1, 3, usb.retry)
+    assert w.port1_input.text() == new and not w.alarm_active
+
+
+def test_usb_refuses_wrong_ambiguous_and_replaced_devices(env, usb, monkeypatch):
+    w = env.w
+    old = usb.attach(0, serial_number="meter")
+    w.port1_input.setText(old)
+    env.start()
+    usb.unplug(0)
+    env.sample(0.1)
+    usb.attach(0, location="1-12", serial_number="meter")
+    usb.attach(1, serial_number="other")
+    usb.attach(2, serial_number="meter", pid=0x1234)
+    port = w.serialport1
+    opened = Mock(wraps=port.open)
+    monkeypatch.setattr(port, "open", opened)
+    usb.retry()
+    opened.assert_not_called()
+    expected = usb.attach(3, serial_number="meter")
+    usb.attach(4, serial_number="meter")
+    usb.retry()
+    opened.assert_not_called()
+    usb.unplug(4)
+
+    # The tty number can be reused between enumeration and the first write.
+    def replace():
+        opened()
+        usb.devices[3][0].serial_number = "other"
+
+    monkeypatch.setattr(port, "open", replace)
+    write = Mock(wraps=port.write)
+    monkeypatch.setattr(port, "write", write)
+    usb.retry()
+    write.assert_not_called()
+    assert not port.is_open and w.port1_input.text() == old
+    assert w.alarm_active and not rows(w.filename)
+    monkeypatch.setattr(port, "open", opened)
+    usb.devices[3][0].serial_number = "meter"
+    usb.exchange(3, 4, usb.retry)
+    assert w.port1_input.text() == expected
+
+
+def test_usb_timeout_preserves_live_connection_but_detects_disappeared_node(env, usb):
+    w = env.w
+    old = usb.attach(0)
+    w.port1_input.setText(old)
+    env.start()
+    usb.exchange(0, 1)
+    scans = usb.scan.call_count
+    usb.exchange(0, b"\x01\x03\x04" + bytes(6))
+    assert w.status_label1.text() == "LOST"
+    assert not w.usb_retry_timer.isActive() and w.serialport1.is_open
+    usb.exchange(0, 3)
+    assert not w.alarm_active and usb.scan.call_count == scans
+    # No EIO, just a stale file descriptor whose name now refers to a fresh port.
+    replacement = usb.attach(1)
+    os.replace(replacement, old)
+    usb.devices[1][0].device = old
+    usb.devices[0][0].device = old + ".removed"
+    env.sample(0.5)
+    assert w.status_label1.text() == "WAIT" and not w.usb_retry_timer.isActive()
+    env.sample(0.5)
+    assert w.status_label1.text() == "LOST" and w.usb_retry_timer.isActive()
+    usb.exchange(1, 5, usb.retry)
+    assert [r[2] for r in rows(w.filename)] == [1, 3, 5]
+
+
+@pytest.mark.parametrize("master", [True, False])
+def test_usb_link_change_cancels_retry_and_new_run_stays_with_original_adapter(env, usb, master):
+    w = env.w
+    w.port1_input.setText(usb.attach(0))
+    env.link(master)
+    if master:
+        env.daq(1)
+    else:
+        env.log_run(START)
+    usb.exchange(0, 1)
+    first = w.filename
+    usb.unplug(0)
+    env.sample(0.1)
+    assert w.usb_retry_timer.isActive()
+    usb.attach(0, location="1-12")
+    if master:
+        env.daq(2)
+    else:
+        env.log = env.raw / "0002" / "run.log"
+        env.log.parent.mkdir()
+        env.log_run(START)
+    assert not w.usb_retry_timer.isActive() and not w.alarm_active
+    assert not w.run_stat and not w.serialport1.is_open
+    new = usb.attach(1)
+    if master:
+        env.daq(2)
+    else:
+        env.log_run(START)
+    assert w.run_stat and w.filename.endswith("run_0002.csv")
+    w.usb_retry_timer.timeout.emit()  # a stale timeout must have no effect
+    usb.exchange(1, 4)
+    assert w.port1_input.text() == new
+    assert [r[2] for r in rows(first)] == [1]
+    assert [r[2] for r in rows(w.filename)] == [4]
+
+
+def test_usb_retry_requires_valid_reading_and_keeps_live_port_open(env, usb, monkeypatch):
+    w = env.w
+    old = usb.attach(0)
+    w.port1_input.setText(old)
+    env.start()
+    usb.exchange(0, 1)
+    usb.unplug(0)
+    env.sample(0.1)
+    new = usb.attach(1)
+    opened = Mock(wraps=w.serialport1.open)
+    monkeypatch.setattr(w.serialport1, "open", opened)
+    for reply in [frame(4)[:-1] + b"\xff", float("nan"), 5000]:
+        usb.exchange(1, reply, usb.retry)
+        assert w.status_label1.text() == "LOST" and w.alarm_active
+        assert w.port1_input.text() == old and len(rows(w.filename)) == 1
+    usb.exchange(1, 0, usb.retry)
+    opened.assert_called_once()
+    assert w.port1_input.text() == new and w.status_label1.text() == "ZERO"
+    assert w.alarm_timer.interval() == 3000
+    assert [r[2] for r in rows(w.filename)] == [1, 0]
+
+
+def test_usb_long_outage_retries_transient_failures_without_log_spam(env, usb, monkeypatch):
+    w = env.w
+    w.port1_input.setText(usb.attach(0))
+    env.start()
+    usb.unplug(0)
+    env.sample(0.1)
+    scan = usb.scan.side_effect
+    usb.scan.side_effect = TypeError("sysfs disappeared")
+    for _ in range(20):
+        usb.retry()
+    assert w.usb_retry_timer.interval() == 2000
+    usb.scan.side_effect = scan
+    new = usb.attach(1)
+    original = w.serialport1.open
+    monkeypatch.setattr(w.serialport1, "open", Mock(side_effect=PermissionError("permission denied")))
+    for _ in range(3):
+        usb.retry()
+    messages = [text for _, _, text in w.log_bus._entries]
+    assert sum("permission denied" in text for text in messages) == 1
+    assert sum("meter disconnected" in text for text in messages) == 1
+    assert w.alarm_active and not rows(w.filename)
+    monkeypatch.setattr(w.serialport1, "open", original)
+    usb.exchange(1, 1, usb.retry)
+    assert w.port1_input.text() == new
+    assert "resumed" in w.log_bus.get_latest_text()
+    usb.unplug(1)
+    env.sample(0.1)
+    assert w.usb_retry_timer.interval() == 500
+
+
+@pytest.mark.parametrize("stop", ["manual", "close"])
+def test_usb_retry_cannot_restart_after_stop(env, usb, stop):
+    w = env.w
+    w.port1_input.setText(usb.attach(0))
+    env.start()
+    usb.unplug(0)
+    env.sample(0.1)
+    assert w.usb_retry_timer.isActive()
+    if stop == "manual":
+        w.stop_button.click()
+    else:
+        w.close()
+    usb.attach(1)
+    usb.scan.reset_mock()
+    w.usb_retry_timer.timeout.emit()
+    env.sample(2)
+    usb.scan.assert_not_called()
+    assert not w.usb_retry_timer.isActive() and not w.alarm_timer.isActive()
+    assert not w.serialport1.is_open and not w.run_stat
+    assert w.file_handle is None and w.filename == "Run_0000.csv"
+
+
+@pytest.mark.parametrize("mode", ["disabled", "dual", "network", "win32"])
+def test_usb_reconnect_never_scans_outside_enabled_single_serial(env, usb, mode, monkeypatch):
+    w = env.w
+    w.port1_input.setText(usb.attach(0))
+    if mode == "disabled":
+        w.usb_reconnect_action.trigger()
+    elif mode == "dual":
+        w.single_mode_action.trigger()
+    elif mode == "network":
+        w.mode_network_action.trigger()
+        sock = Mock()
+        sock.recv.return_value = b""
+        monkeypatch.setattr(cm.socket, "socket", Mock(return_value=sock))
+    else:
+        monkeypatch.setattr(cm, "sys", SimpleNamespace(platform="win32"))
+        w.single_mode_action.trigger()
+        w.single_mode_action.trigger()
+    env.start()
+    usb.unplug(0)
+    env.sample(0.1)
+    assert w.status_label1.text() == "LOST" and w.alarm_active
+    assert not w.usb_retry_timer.isActive()
+    usb.scan.assert_not_called()
